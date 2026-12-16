@@ -79,6 +79,11 @@ def test_validate_output_rejects_unsupported_dtypes(dtype):
 def test_get_sandbox():
     assert get_sandbox("local").name == "local"
     assert isinstance(get_sandbox("docker"), DockerSandbox)
+    configured = get_sandbox("docker", image="custom:tag", memory="4g", cpus=2, pids_limit=64)
+    assert isinstance(configured, DockerSandbox)
+    assert (configured.image, configured.memory, configured.cpus, configured.pids_limit) == (
+        "custom:tag", "4g", 2, 64
+    )
     with pytest.raises(ValueError):
         get_sandbox("nope")
 
@@ -216,9 +221,23 @@ def test_docker_job_root_defaults_under_home(monkeypatch, tmp_path):
 
 
 def _fake_docker_run(seen):
-    """Stand-in for `docker run`: records the bind-mounted job dir and writes the image."""
+    """Stand-in for image inspection and `docker run`."""
 
     def run(cmd, **kwargs):
+        if cmd[1:3] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout='[{"Id":"sha256:test-image","Config":{"Labels":{'
+                '"org.dlens.lenstronomy.version":"1.9.2",'
+                '"org.dlens.numpy.version":"1.26.4",'
+                '"org.dlens.scipy.version":"1.13.1",'
+                '"org.dlens.astropy.version":"5.3.4",'
+                '"org.dlens.pyhalo.commit":"pyhalo-sha",'
+                '"org.dlens.deeplensesim.commit":"deeplensesim-sha",'
+                '"org.dlens.colossus.version":"1.3.9"}}}]',
+                stderr="",
+            )
         job_dir = cmd[cmd.index("-v") + 1].removesuffix(":/work")
         seen["job_dir"] = job_dir
         seen["prog_written"] = os.path.exists(os.path.join(job_dir, "prog.py"))
@@ -236,12 +255,50 @@ def test_docker_sandbox_mounts_a_job_dir_under_the_job_root(monkeypatch, tmp_pat
     monkeypatch.setattr(_sandbox.subprocess, "run", _fake_docker_run(seen))
     r = DockerSandbox().run(_GOOD)
     assert r.ok
+    assert r.provenance.image_id == "sha256:test-image"
+    assert r.provenance.lenstronomy_version == "1.9.2"
+    assert r.provenance.numpy_version == "1.26.4"
+    assert r.provenance.scipy_version == "1.13.1"
+    assert r.provenance.astropy_version == "5.3.4"
+    assert r.provenance.pyhalo_commit == "pyhalo-sha"
+    assert r.provenance.deeplensesim_commit == "deeplensesim-sha"
+    assert r.provenance.colossus_version == "1.3.9"
     assert os.path.dirname(seen["job_dir"]) == str(tmp_path)
     assert seen["prog_written"]
     # The image comes back in memory and the job dir is gone.
     assert np.load(io.BytesIO(r.output)).shape == (8, 8)
     assert validate_output(r).passed
     assert list(tmp_path.iterdir()) == []
+
+
+def test_docker_sandbox_pulls_missing_remote_image(monkeypatch, tmp_path):
+    from dlens.tools import _sandbox
+
+    monkeypatch.setenv("DLENS_SANDBOX_DIR", str(tmp_path))
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1:3] == ["image", "inspect"] and calls.count(
+            ["docker", "image", "inspect", "remote:tag"]
+        ) == 1:
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="Error response from daemon: No such image: remote:tag"
+            )
+        if cmd[1] == "pull":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[1:3] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='[{"Id":"sha256:pulled-image","Config":{"Labels":null}}]', stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(_sandbox.subprocess, "run", fake_run)
+    result = DockerSandbox("remote:tag").run("pass\n")
+
+    assert result.ok
+    assert result.provenance.image_id == "sha256:pulled-image"
+    assert [cmd[1] for cmd in calls] == ["image", "pull", "image", "run"]
 
 
 def test_docker_sandbox_sets_isolation_flags(monkeypatch, tmp_path):
@@ -252,6 +309,8 @@ def test_docker_sandbox_sets_isolation_flags(monkeypatch, tmp_path):
     base_run = _fake_docker_run(seen)
 
     def fake_run(cmd, **kwargs):
+        if cmd[1:3] == ["image", "inspect"]:
+            return base_run(cmd, **kwargs)
         seen["cmd"] = cmd
         return base_run(cmd, **kwargs)
 
@@ -260,6 +319,31 @@ def test_docker_sandbox_sets_isolation_flags(monkeypatch, tmp_path):
     assert r.ok
     for flag in ("--network=none", "--memory=2g", "--cpus=1", "--pids-limit=256"):
         assert flag in seen["cmd"]
+    assert "sha256:test-image" in seen["cmd"]
+
+
+def test_docker_sandbox_configuration_precedence_and_limits(monkeypatch):
+    monkeypatch.setenv("DLENS_SANDBOX_IMAGE", "from-env:tag")
+    monkeypatch.setenv("DLENS_SANDBOX_MEMORY", "3g")
+    monkeypatch.setenv("DLENS_SANDBOX_CPUS", "2.5")
+    monkeypatch.setenv("DLENS_SANDBOX_PIDS_LIMIT", "128")
+
+    configured = DockerSandbox()
+    assert (configured.image, configured.memory, configured.cpus, configured.pids_limit) == (
+        "from-env:tag", "3g", 2.5, 128
+    )
+    explicit = DockerSandbox("explicit:tag", memory="4g", cpus=4, pids_limit=64)
+    assert (explicit.image, explicit.memory, explicit.cpus, explicit.pids_limit) == (
+        "explicit:tag", "4g", 4, 64
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"cpus": 0}, {"cpus": float("inf")}, {"pids_limit": 0}, {"memory": ""}]
+)
+def test_docker_sandbox_rejects_invalid_limits(kwargs):
+    with pytest.raises(ValueError):
+        DockerSandbox(**kwargs)
 
 
 def test_docker_sandbox_reports_missing_docker_binary(monkeypatch, tmp_path):
@@ -293,6 +377,8 @@ def test_docker_sandbox_replaces_non_utf8_output(monkeypatch, tmp_path):
     real_run = subprocess.run
 
     def fake_run(cmd, **kwargs):
+        if cmd[1:3] == ["image", "inspect"]:
+            return _fake_docker_run({})(cmd, **kwargs)
         return real_run(
             [sys.executable, "-c", "import sys; sys.stderr.buffer.write(b'warning: \\xff\\n')"],
             **kwargs,
@@ -349,6 +435,8 @@ def test_docker_sandbox_writes_the_program_as_utf8(monkeypatch, tmp_path, code):
     real_run = subprocess.run
 
     def fake_run(cmd, **kwargs):
+        if cmd[1:3] == ["image", "inspect"]:
+            return _fake_docker_run({})(cmd, **kwargs)
         # Run the bind-mounted prog.py with a host Python, which, like the
         # container's, reads source as UTF-8.
         job_dir = cmd[cmd.index("-v") + 1].removesuffix(":/work")
@@ -398,6 +486,8 @@ def test_docker_sandbox_rejects_symlink_output(monkeypatch, tmp_path):
     monkeypatch.setenv("DLENS_SANDBOX_DIR", str(jobs))
 
     def fake_run(cmd, **kwargs):
+        if cmd[1:3] == ["image", "inspect"]:
+            return _fake_docker_run({})(cmd, **kwargs)
         job_dir = cmd[cmd.index("-v") + 1].removesuffix(":/work")
         os.symlink(canary, os.path.join(job_dir, "output.npy"))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -562,6 +652,8 @@ def test_docker_sandbox_reports_in_container_timeout(monkeypatch, tmp_path):
     monkeypatch.setenv("DLENS_SANDBOX_DIR", str(tmp_path))
 
     def fake_run(cmd, **kwargs):
+        if cmd[1:3] == ["image", "inspect"]:
+            return _fake_docker_run({})(cmd, **kwargs)
         return subprocess.CompletedProcess(cmd, 124, stdout="", stderr="")
 
     monkeypatch.setattr(_sandbox.subprocess, "run", fake_run)
@@ -577,6 +669,8 @@ def test_docker_sandbox_reports_sigkill(monkeypatch, tmp_path):
     monkeypatch.setenv("DLENS_SANDBOX_DIR", str(tmp_path))
 
     def fake_run(cmd, **kwargs):
+        if cmd[1:3] == ["image", "inspect"]:
+            return _fake_docker_run({})(cmd, **kwargs)
         return subprocess.CompletedProcess(cmd, 137, stdout="", stderr="")
 
     monkeypatch.setattr(_sandbox.subprocess, "run", fake_run)
@@ -599,6 +693,8 @@ def test_docker_sandbox_rounds_container_timeout_up(
     seen = {}
 
     def fake_run(cmd, **kwargs):
+        if cmd[1:3] == ["image", "inspect"]:
+            return _fake_docker_run({})(cmd, **kwargs)
         seen["cmd"] = cmd
         return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="boom")
 

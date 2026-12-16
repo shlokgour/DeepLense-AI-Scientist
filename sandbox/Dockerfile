@@ -47,6 +47,15 @@ RUN pip install --no-cache-dir --timeout 120 --retries 5 \
     "git+https://github.com/mwt5345/DeepLenseSim.git@${DEEPLENSESIM_COMMIT}"
 
 
+LABEL org.dlens.lenstronomy.version="1.9.2" \
+      org.dlens.numpy.version="1.26.4" \
+      org.dlens.scipy.version="1.13.1" \
+      org.dlens.astropy.version="5.3.4" \
+      org.dlens.pyhalo.commit="${PYHALO_COMMIT}" \
+      org.dlens.deeplensesim.commit="${DEEPLENSESIM_COMMIT}" \
+      org.dlens.colossus.version="${COLOSSUS_VERSION}"
+
+
 # Untrusted generated code runs as a non-root user.
 RUN useradd -m -u 10001 sandbox
 USER sandbox
