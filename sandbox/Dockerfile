@@ -56,6 +56,8 @@ LABEL org.dlens.lenstronomy.version="1.9.2" \
       org.dlens.colossus.version="${COLOSSUS_VERSION}"
 
 
+COPY smoke_test.py /opt/dlens/smoke_test.py
+
 # Untrusted generated code runs as a non-root user.
 RUN useradd -m -u 10001 sandbox
 USER sandbox

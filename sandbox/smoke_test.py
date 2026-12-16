@@ -13,6 +13,8 @@ from lenstronomy.ImSim.image_model import ImageModel
 from lenstronomy.LensModel.lens_model import LensModel
 from lenstronomy.LightModel.light_model import LightModel
 
+EXPECTED_SHA256 = "f8cdd17c901e45c38e88e9f3d7de56d9c5bab9ee35a6f66817452315e9d49dc0"
+
 num_pix = 64
 pixel_size = 0.08
 data = ImageData(
@@ -45,13 +47,16 @@ image = model.image(
     ],
 )
 image = np.ascontiguousarray(image)
+result = {
+    "shape": image.shape,
+    "dtype": str(image.dtype),
+    "sha256": hashlib.sha256(image.view(np.uint8)).hexdigest(),
+    "sum": float(image.sum()),
+}
+if result["sha256"] != EXPECTED_SHA256:
+    raise SystemExit(f"render hash changed: {result['sha256']}")
 print(
     json.dumps(
-        {
-            "shape": image.shape,
-            "dtype": str(image.dtype),
-            "sha256": hashlib.sha256(image.view(np.uint8)).hexdigest(),
-            "sum": float(image.sum()),
-        }
+        result
     )
 )

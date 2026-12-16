@@ -1,0 +1,38 @@
+name: Sandbox image smoke test
+
+on:
+  push:
+    paths:
+      - "sandbox/**"
+      - ".github/workflows/sandbox-smoke.yml"
+  pull_request:
+    paths:
+      - "sandbox/**"
+      - ".github/workflows/sandbox-smoke.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build sandbox image
+        uses: docker/build-push-action@v6
+        with:
+          context: sandbox
+          file: sandbox/Dockerfile
+          load: true
+          tags: dlens-lenstronomy:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Render deterministic smoke image
+        run: docker run --rm --network=none dlens-lenstronomy:smoke python /opt/dlens/smoke_test.py
