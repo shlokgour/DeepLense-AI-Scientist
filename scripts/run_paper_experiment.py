@@ -28,12 +28,13 @@ import time
 from dlens.agents._architecture_search import ArchitectureGenerator, ArchitectureJudge, ArchitectureSearch
 from dlens.agents._experiment_loop import ExperimentLoop
 from dlens.agents._experiment_planner import ExperimentPlanner, ReActPlannerStrategy
-from dlens.config import DEFAULT_LLM, build_llm
+from dlens.config import _llm_model_id, build_llm
 from dlens.schemas._experiment import ExperimentState
 from dlens.schemas._model_design import ArchFamily, ArchitectureSpec, TrainingConfig
 from dlens.tools._analysis import compute_analysis
 from dlens.tools._torch_backends import TorchInferBackend, TorchTrainBackend
 from dlens.tools._training import build_dataset_ref as _ref
+from dlens.tools._training import require_distinct_dirs
 
 RULE = "=" * 78
 _ARMS_COMPLETE = {"done": False}  # set only after both tuning arms finish
@@ -41,13 +42,15 @@ _ARMS_COMPLETE = {"done": False}  # set only after both tuning arms finish
 
 def _best_val_run(state: ExperimentState):
     """Select the iteration with the best VAL accuracy (selection happens on val only)."""
-    return max(state.runs, key=lambda r: r.infer_result.accuracy or -1.0)
+    return max(state.runs, key=lambda r: r.infer_result.accuracy)
 
 
 def _print_state(tag: str, state: ExperimentState) -> None:
     for r in state.runs:
         tr = r.train_result.metrics.get("train_accuracy", float("nan"))
-        va = r.infer_result.accuracy or float("nan")
+        va = r.infer_result.accuracy
+        if va is None:
+            raise ValueError(f"Missing validation accuracy for {tag} iteration {r.iteration}.")
         d = r.planner_decision
         auc_str = (
             f"{r.analysis_result.macro_auc:.4f}"
@@ -60,8 +63,9 @@ def _print_state(tag: str, state: ExperimentState) -> None:
 
 
 def final_test_evaluation(test_root: str, classes: list[str], arms: dict[str, dict]) -> dict:
-    """THE ONLY place the test set is loaded. Asserts both arms are complete."""
-    assert _ARMS_COMPLETE["done"], "test evaluation attempted before both arms completed"
+    """THE ONLY place the test set is loaded. Requires both arms to be complete."""
+    if not _ARMS_COMPLETE["done"]:
+        raise RuntimeError("test evaluation attempted before both arms completed")
     test_ref = _ref(test_root, classes)
     print(f"\n{RULE}\n  PHASE C — FINAL TEST (single evaluation; {test_ref.num_samples} images)\n{RULE}")
     infer = TorchInferBackend()
@@ -93,15 +97,25 @@ async def main() -> int:
     p.add_argument("--tune-iterations", type=int, default=4)
     p.add_argument("--out-json", default=None)
     args = p.parse_args()
+    classes = [c.strip() for c in args.classes.split(",")]
+    if not all(classes) or len(set(classes)) != len(classes):
+        p.error("--classes must contain unique, nonempty class names")
     if args.top_k < 1:
         p.error("--top-k must be >= 1")
 
-    classes = args.classes.split(",")
-    train_ref = _ref(os.path.join(args.data_root, args.train_dir), classes)
-    val_ref = _ref(os.path.join(args.data_root, args.val_dir), classes)
+    out = args.out_json or os.path.join(args.data_root, "paper_run.json")
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+
+    train_path = os.path.join(args.data_root, args.train_dir)
+    val_path = os.path.join(args.data_root, args.val_dir)
+    require_distinct_dirs(p, "--train-dir", train_path, "--val-dir", val_path)
+    require_distinct_dirs(p, "--test-root", args.test_root, "--train-dir", train_path)
+    require_distinct_dirs(p, "--test-root", args.test_root, "--val-dir", val_path)
+    train_ref = _ref(train_path, classes)
+    val_ref = _ref(val_path, classes)
 
     llm = build_llm()  # from DLENS_LLM
-    llm_id = os.getenv("DLENS_LLM") or DEFAULT_LLM
+    llm_id = _llm_model_id()
     import torch
     print(RULE)
     print("  DEFINITIVE PAPER RUN — gpt-5.2 end to end, held-out test evaluated once")
@@ -110,7 +124,8 @@ async def main() -> int:
     print(f"  data: {train_ref.num_samples} train / {val_ref.num_samples} val "
           f"(test loaded only in Phase C) | {train_ref.image_shape}px")
     print(RULE, flush=True)
-    assert getattr(llm, "model_name", "") == "gpt-5.2", "this run requires DLENS_LLM=gpt-5.2"
+    if getattr(llm, "model_name", "") != "gpt-5.2":
+        raise RuntimeError("this run requires DLENS_LLM=gpt-5.2")
 
     train_backend = TorchTrainBackend(output_root=os.path.join(args.data_root, "paper_runs"))
     infer_backend = TorchInferBackend()

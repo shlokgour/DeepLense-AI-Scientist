@@ -37,6 +37,15 @@ class SRMetricsTests(unittest.TestCase):
         self.assertAlmostEqual(float(scores[0]), 0.0, places=6)
         self.assertAlmostEqual(float(scores[1]), 20 * math.log10(2), places=6)
 
+    def test_psnr_extreme_data_range_stays_finite(self) -> None:
+        target = torch.zeros((1, 1, 16, 16))
+        prediction = torch.ones_like(target)
+        # MSE is 1, so PSNR is 20 * log10(data_range): 4000 dB and -4000 dB.
+        for data_range, expected in ((1e200, 4000.0), (1e-200, -4000.0)):
+            score = psnr_per_image(prediction, target, data_range=data_range)
+            self.assertAlmostEqual(float(score[0]), expected, places=6)
+        self.assertTrue(torch.isinf(psnr_per_image(target, target, data_range=1e200)).all())
+
     def test_identical_images(self) -> None:
         image = torch.rand((2, 1, 16, 16), generator=torch.Generator().manual_seed(7))
         self.assertTrue(torch.isinf(psnr_per_image(image, image)).all())
@@ -83,6 +92,55 @@ class SRMetricsTests(unittest.TestCase):
             psnr_per_image(image, image[:, :, :8, :8])
         with self.assertRaisesRegex(ValueError, "at least as large"):
             ssim_per_image(image[:, :, :8, :8], image[:, :, :8, :8])
+
+    def test_ssim_rejects_non_finite_or_non_positive_sigma(self) -> None:
+        image = torch.zeros((1, 1, 16, 16), dtype=torch.float32)
+        for sigma in (float("nan"), float("inf"), float("-inf"), 0.0, -1.0):
+            with self.subTest(sigma=sigma), self.assertRaisesRegex(ValueError, "sigma"):
+                ssim_per_image(image, image, sigma=sigma)
+
+    def test_ssim_rejects_non_finite_gaussian_window(self) -> None:
+        image = torch.zeros((1, 1, 16, 16), dtype=torch.float32)
+        # This sigma is finite and positive, but the float32 denominator rounds
+        # to zero, so the Gaussian's central weight evaluates 0 / 0.
+        with self.assertRaisesRegex(ValueError, "Gaussian window"):
+            ssim_per_image(image, image, sigma=1e-23)
+
+    def test_ssim_accepts_valid_sigma(self) -> None:
+        image = torch.rand((2, 1, 16, 16), generator=torch.Generator().manual_seed(7))
+        for sigma in (0.5, 1.5, 2.0):
+            with self.subTest(sigma=sigma):
+                torch.testing.assert_close(
+                    ssim_per_image(image, image, sigma=sigma), torch.ones(2),
+                    atol=1e-5, rtol=0,
+                )
+
+    def test_ssim_promotes_input_dtypes(self) -> None:
+        # Integer inputs should be promoted to float64.
+        target = torch.zeros((1, 1, 16, 16), dtype=torch.int64)
+        prediction = torch.ones_like(target)
+
+        score = ssim_per_image(prediction, target)
+        self.assertEqual(score.dtype, torch.float64)
+
+        # Boolean inputs should be promoted to float64.
+        target_bool = torch.zeros((1, 1, 16, 16), dtype=torch.bool)
+        prediction_bool = torch.ones_like(target_bool)
+
+        score = ssim_per_image(prediction_bool, target_bool)
+        self.assertEqual(score.dtype, torch.float64)
+
+        # Mixed floating inputs should use the promoted dtype.
+        target32 = torch.zeros((1, 1, 16, 16), dtype=torch.float32)
+        prediction64 = torch.ones((1, 1, 16, 16), dtype=torch.float64)
+
+        score = ssim_per_image(prediction64, target32)
+        self.assertEqual(score.dtype, torch.float64)
+
+        # Float32 inputs should remain float32.
+        image = torch.rand((1, 1, 16, 16), dtype=torch.float32)
+        score = ssim_per_image(image, image)
+        self.assertEqual(score.dtype, torch.float32)
 
 
 if __name__ == "__main__":

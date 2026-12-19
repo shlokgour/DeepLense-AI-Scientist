@@ -22,6 +22,8 @@ from pydantic_ai import Agent, RunContext
 
 from dlens.schemas._downstream import DatasetRef, TrainResult
 from dlens.schemas._model_design import ArchitectureSpec, TrainingConfig
+from dlens.tools._npy import load_npy
+from dlens.tools._provenance import make_provenance
 
 
 def _iter_class_files(root: str, class_names: Sequence[str]) -> list[tuple[str, list[str]]]:
@@ -57,7 +59,9 @@ def build_dataset_ref(root: str, class_names: Sequence[str]) -> DatasetRef:
             f"(requested classes={classes})."
         )
     first_file = per_class[0][1][0]
-    sample = np.load(first_file)
+    sample = load_npy(first_file)
+    if sample.dtype == object:  # official axion files store [image, axion_mass]
+        sample = np.asarray(sample[0])
     total = sum(len(files) for _, files in per_class)
     return DatasetRef(
         root=root,
@@ -67,6 +71,14 @@ def build_dataset_ref(root: str, class_names: Sequence[str]) -> DatasetRef:
     )
 
 
+def require_distinct_dirs(parser, flag_a: str, path_a: str, flag_b: str, path_b: str) -> None:
+    """Exit with a parser error when two dataset flags point to the same directory."""
+    if os.path.isdir(path_a) and os.path.isdir(path_b) and os.path.samefile(path_a, path_b):
+        parser.error(
+            f"{flag_a} ({path_a}) and {flag_b} ({path_b}) must point to different directories."
+        )
+
+
 def load_dataset(ref: DatasetRef) -> tuple[np.ndarray, np.ndarray]:
     """Load ``<class>_*.npy`` arrays under ``ref.root`` into (X[N, D], y[N])."""
     xs: list[np.ndarray] = []
@@ -74,6 +86,8 @@ def load_dataset(ref: DatasetRef) -> tuple[np.ndarray, np.ndarray]:
     for label, (_, files) in enumerate(_iter_class_files(ref.root, ref.class_names)):
         for fp in files:
             image = np.load(fp).astype(np.float64)
+            if image.shape != ref.image_shape:
+                raise ValueError(f"{fp}: expected shape {ref.image_shape}, got {image.shape}")
             if not np.isfinite(image).all():
                 raise ValueError(f"{fp}: image contains non-finite pixels")
             xs.append(image.ravel())
@@ -88,6 +102,15 @@ def _standardize(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     sd = x.std(axis=0)
     sd[sd == 0] = 1.0
     return (x - mu) / sd, mu, sd
+
+
+class TrainingDivergedError(RuntimeError):
+    """Training produced a non-finite loss or non-finite weights.
+
+    Raised instead of returning a :class:`TrainResult`, so a diverged run cannot be
+    recorded or saved. Defined here rather than in a backend module so callers can
+    catch it without importing torch.
+    """
 
 
 @runtime_checkable
@@ -111,6 +134,11 @@ class CentroidTrainBackend:
     def train(
         self, dataset: DatasetRef, architecture: ArchitectureSpec, config: TrainingConfig
     ) -> TrainResult:
+        if dataset.num_classes < 2:
+            raise ValueError(
+                "Classification training requires at least two classes; "
+                f"got {dataset.num_classes}."
+            )
         x, y = load_dataset(dataset)
         k = dataset.num_classes
         counts = np.bincount(y, minlength=k)
@@ -143,6 +171,13 @@ class CentroidTrainBackend:
             num_classes=k,
             metrics={"train_accuracy": acc},
             epochs_run=config.epochs,
+            provenance=make_provenance(
+                backend=self.name,
+                device="cpu",
+                seed=None,
+                architecture=architecture,
+                training_config=config,
+            ),
         )
 
 
@@ -161,6 +196,13 @@ class MockTrainBackend:
             num_classes=dataset.num_classes,
             metrics={"train_accuracy": 0.9, "val_accuracy": 0.85},
             epochs_run=config.epochs,
+            provenance=make_provenance(
+                backend=self.name,
+                device="cpu",
+                seed=None,
+                architecture=architecture,
+                training_config=config,
+            ),
         )
 
 
@@ -181,6 +223,9 @@ def get_train_backend(name: str = "auto", *, output_root: str = "models") -> Tra
 class TrainDeps:
     backend: TrainBackend
     last_result: TrainResult | None = None
+    dataset: DatasetRef | None = None
+    architecture: ArchitectureSpec | None = None
+    training_config: TrainingConfig | None = None
 
 
 def register_train_tool(agent: Agent) -> None:
@@ -189,11 +234,19 @@ def register_train_tool(agent: Agent) -> None:
     @agent.tool
     def train_model(
         ctx: RunContext[TrainDeps],
-        dataset: DatasetRef,
-        architecture: ArchitectureSpec,
-        training_config: TrainingConfig,
+        dataset: DatasetRef | None = None,
+        architecture: ArchitectureSpec | None = None,
+        training_config: TrainingConfig | None = None,
     ) -> dict:
-        """Train a classification model on the dataset and return run id, weights path, metrics."""
-        result = ctx.deps.backend.train(dataset, architecture, training_config)
+        """Train using caller-pinned inputs; optional legacy arguments are ignored."""
+        if (
+            ctx.deps.dataset is None
+            or ctx.deps.architecture is None
+            or ctx.deps.training_config is None
+        ):
+            raise RuntimeError("Training inputs are not configured for this run.")
+        result = ctx.deps.backend.train(
+            ctx.deps.dataset, ctx.deps.architecture, ctx.deps.training_config
+        )
         ctx.deps.last_result = result
         return result.model_dump(mode="json")

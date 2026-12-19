@@ -52,6 +52,41 @@ def _spec(name, family, depths, widths, shape, n_classes):
     })
 
 
+def trajectory_json(state) -> list[dict]:
+    """Flatten the tuning trajectory while retaining its existing decision fields."""
+    trajectory = []
+    for r in state.runs:
+        val_acc = r.infer_result.accuracy
+        if val_acc is None:
+            raise ValueError(f"Missing validation accuracy for iteration {r.iteration}.")
+        train_acc = r.train_result.metrics.get("train_accuracy")
+        trajectory.append({
+            "iteration": r.iteration,
+            "train_accuracy": train_acc,
+            "val_accuracy": val_acc,
+            "gap": round((train_acc or 0) - val_acc, 4),
+            "macro_auc": r.analysis_result.macro_auc,
+            "planner_action": (
+                r.planner_decision.action.value if r.planner_decision else None
+            ),
+            "planner_rationale": (
+                r.planner_decision.rationale if r.planner_decision else None
+            ),
+            "planner_updated_params": (
+                r.planner_decision.updated_params if r.planner_decision else None
+            ),
+            "planner_source": (
+                r.planner_decision.source if r.planner_decision else None
+            ),
+            "planner_decision": (
+                r.planner_decision.planner_decision.model_dump(mode="json")
+                if r.planner_decision and r.planner_decision.planner_decision
+                else None
+            ),
+        })
+    return trajectory
+
+
 async def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--stage", choices=["round3", "tune"], required=True)
@@ -71,16 +106,30 @@ async def main() -> int:
                    help="Training seed; the pilot protocol uses 0 and 1.")
     p.add_argument("--out", required=True)
     args = p.parse_args()
+    if args.stage == "tune" and not args.test_root:
+        p.error("--test-root is required for --stage tune")
+    if args.seed < 0:
+        p.error("--seed must be >= 0")
+    if args.stage == "tune" and not os.path.isdir(os.path.expanduser(args.test_root)):
+        p.error(f"--test-root {args.test_root} is not an existing directory")
 
     from dlens.agents._architecture_search import _params_m
     from dlens.schemas._model_design import TrainingConfig
     from dlens.tools._analysis import compute_analysis
     from dlens.tools._torch_backends import TorchInferBackend, TorchTrainBackend
+    from dlens.tools._training import require_distinct_dirs
 
     root = os.path.expanduser(args.data_root)
     classes = [c.strip() for c in args.classes.split(",")]
-    train_ref = _ref(os.path.join(root, args.train_dir), classes)
-    val_ref = _ref(os.path.join(root, args.val_dir), classes)
+    train_path = os.path.join(root, args.train_dir)
+    val_path = os.path.join(root, args.val_dir)
+    require_distinct_dirs(p, "--train-dir", train_path, "--val-dir", val_path)
+    if args.stage == "tune":
+        test_path = os.path.expanduser(args.test_root)
+        require_distinct_dirs(p, "--test-root", test_path, "--train-dir", train_path)
+        require_distinct_dirs(p, "--test-root", test_path, "--val-dir", val_path)
+    train_ref = _ref(train_path, classes)
+    val_ref = _ref(val_path, classes)
     train_backend = TorchTrainBackend(
         output_root=os.path.join(root, f"finish_runs_s{args.seed}"), seed=args.seed)
     infer_backend = TorchInferBackend()
@@ -100,10 +149,12 @@ async def main() -> int:
             t0 = time.monotonic()
             tr = train_backend.train(train_ref, spec, cfg)
             ir = infer_backend.infer(tr.weights_path, val_ref)
+            va = ir.accuracy
+            if va is None:
+                raise ValueError(f"Missing validation accuracy for {name}.")
             ar = compute_analysis(ir, val_ref.class_names)
             dt = round(time.monotonic() - t0, 1)
             ta = float(tr.metrics.get("train_accuracy", float("nan")))
-            va = float(ir.accuracy or float("nan"))
             out["results"].append({
                 "name": name, "family": fam, "params_m": _params_m(spec),
                 "train_accuracy": ta, "val_accuracy": va, "gap": round(ta - va, 4),
@@ -126,7 +177,6 @@ async def main() -> int:
         return 0
 
     # ---------------------------------------------------------------- tune --
-    assert args.test_root, "--test-root is required for --stage tune"
     from dlens.agents._experiment_loop import ExperimentLoop
     from dlens.agents._experiment_planner import ExperimentPlanner, ReActPlannerStrategy
     from dlens.config import build_llm
@@ -166,26 +216,16 @@ async def main() -> int:
     )
 
     # Select on validation only, then touch the test set exactly once.
-    best_run = max(state.runs, key=lambda r: r.infer_result.accuracy or -1.0)
-    test_ref = _ref(os.path.expanduser(args.test_root), classes)
+    trajectory = trajectory_json(state)
+    best_run = max(state.runs, key=lambda r: r.infer_result.accuracy)
+    test_ref = _ref(test_path, classes)
     ir = infer_backend.infer(best_run.train_result.weights_path, test_ref)
     ar = compute_analysis(ir, classes)
 
     out = {
         "stage": "tune", "seed": args.seed, "winner": winner.model_dump(mode="json"),
         "search_val_accuracy": winner_val,
-        "trajectory": [{
-            "iteration": r.iteration,
-            "train_accuracy": r.train_result.metrics.get("train_accuracy"),
-            "val_accuracy": r.infer_result.accuracy,
-            "gap": round((r.train_result.metrics.get("train_accuracy") or 0)
-                         - (r.infer_result.accuracy or 0), 4),
-            "macro_auc": r.analysis_result.macro_auc,
-            "planner_action": (r.planner_decision.action.value if r.planner_decision else None),
-            "planner_rationale": (r.planner_decision.rationale if r.planner_decision else None),
-            "planner_updated_params": (r.planner_decision.updated_params
-                                       if r.planner_decision else None),
-        } for r in state.runs],
+        "trajectory": trajectory,
         "best_iteration": best_run.iteration,
         "best_val_accuracy": best_run.infer_result.accuracy,
         "test": {"n_test": test_ref.num_samples, "test_accuracy": ir.accuracy,

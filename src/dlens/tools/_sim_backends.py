@@ -17,11 +17,17 @@ the mock when DeepLenseSim isn't importable).
 
 from __future__ import annotations
 
+import io
+import json
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Protocol, runtime_checkable
 
 import numpy as np
 
 from dlens.schemas import SimConfig, SimModelConfig, SubstructureType
+from dlens.tools._sandbox import _MAX_OUTPUT_BYTES, DockerSandbox, _validate_timeout
 
 # Pixel grid size per model configuration (matches simple_sim / simple_sim_2).
 _SHAPE_BY_MODEL: dict[SimModelConfig, int] = {
@@ -29,6 +35,9 @@ _SHAPE_BY_MODEL: dict[SimModelConfig, int] = {
     SimModelConfig.MODEL_II: 64,
     SimModelConfig.MODEL_III: 64,
 }
+_CONTAINER_RENDER_SCRIPT = "/opt/dlens/render_deeplense.py"
+_MAX_BYTES_PER_PIXEL = 8
+_NPY_HEADER_ALLOWANCE = 4096
 
 
 @runtime_checkable
@@ -37,9 +46,82 @@ class SimBackend(Protocol):
 
     name: str
 
-    def generate(self, config: SimConfig) -> list[np.ndarray]:
-        """Return ``config.num_images`` 2-D image arrays."""
+    def generate(self, config: SimConfig, *, seed: int | None = None) -> list[np.ndarray]:
+        """Return ``config.num_images`` 2-D image arrays.
+
+        ``seed`` is optional (#422). When it is set, image ``i`` is drawn from
+        ``image_seed(seed, i)``. When it is ``None``, the backend behaves
+        exactly as it did before seeding existed.
+        """
         ...
+
+
+# Each image seed is 4 x 32 = 128 bits. With one 32-bit word, two images among
+# 50,000 share a seed with about a 25% chance (birthday bound); with 128 bits
+# that chance is negligible.
+_IMAGE_SEED_WORDS = 4
+
+# How image seeds are derived, written to seed.json so a run can be regenerated.
+IMAGE_SEED_RULE = (
+    f"numpy.random.SeedSequence([seed, index]).generate_state({_IMAGE_SEED_WORDS})"
+)
+
+# NumPy's global random state is shared by every thread in the process.
+_GLOBAL_STATE_LOCK = threading.Lock()
+
+
+def image_seed(base_seed: int, index: int) -> np.ndarray:
+    """Return the seed for image ``index`` of a run seeded with ``base_seed``.
+
+    The seed is ``SeedSequence([base_seed, index]).generate_state(4)``: four
+    32-bit words (128 bits). ``SeedSequence([base_seed, index])`` gives every
+    image its own independent stream (with ``base_seed + index``, runs with
+    neighbouring base seeds would share most of their images), and image ``i``
+    can be regenerated from the base seed and its index alone.
+    ``np.random.seed`` rejects a single integer above ``2**32 - 1`` but accepts
+    an array of 32-bit words and uses all of them, and so does
+    ``np.random.default_rng``.
+
+    To regenerate image ``i`` of a seeded run, read ``seed`` from its
+    ``seed.json`` and either:
+
+    * call ``backend.generate(config, seed=seed)`` with ``num_images = i + 1``
+      and keep the last image (image ``i`` depends only on the seed and ``i``,
+      so the earlier images do not change it), or
+    * render one image directly: ``DeepLensBackend`` seeds the global state
+      with ``np.random.seed(image_seed(seed, i))`` and runs the DeepLenseSim
+      call sequence once; ``MockBackend`` draws image ``i`` from
+      ``np.random.default_rng(image_seed(seed, i))``.
+
+    Use the same ``SimConfig`` (from ``metadata.json``) and backend, and the
+    same DeepLenseSim, lenstronomy and pyHalo versions.
+    """
+    return np.random.SeedSequence([base_seed, index]).generate_state(_IMAGE_SEED_WORDS)
+
+
+@contextmanager
+def _seeded_global_state(seed: np.ndarray) -> Iterator[None]:
+    """Seed NumPy's global random state for the block, then restore it.
+
+    DeepLenseSim and pyHalo draw from ``np.random.*`` (the global state), so
+    seeding it is what makes a render reproducible. The saved state is put back
+    in ``finally``, even when the render raises, so code that runs afterwards
+    sees the same state as before.
+
+    The module-level lock is held for the whole block, so two seeded renders in
+    different threads run one after the other instead of reseeding each
+    other's state. It does not stop other code from drawing from ``np.random``
+    in another thread during the block: such draws would change the render and
+    use up some of its seeded numbers. The lock is not re-entrant, so the block
+    must not be nested.
+    """
+    with _GLOBAL_STATE_LOCK:
+        saved = np.random.get_state()
+        np.random.seed(seed)
+        try:
+            yield
+        finally:
+            np.random.set_state(saved)
 
 
 def deeplense_available() -> bool:
@@ -69,51 +151,60 @@ class DeepLensBackend:
 
     name = "deeplense"
 
-    def generate(self, config: SimConfig) -> list[np.ndarray]:
+    def generate(self, config: SimConfig, *, seed: int | None = None) -> list[np.ndarray]:
         from deeplense.lens import DeepLens  # lazy: heavy scientific deps
 
         images: list[np.ndarray] = []
-        for _ in range(config.num_images):
-            kwargs = {
-                "H0": config.cosmology.H0,
-                "Om0": config.cosmology.Om0,
-                "Ob0": config.cosmology.Ob0,
-                "z_halo": config.z_halo,
-                "z_gal": config.z_source,
-            }
-            if config.axion_mass is not None:
-                kwargs["axion_mass"] = config.axion_mass
-
-            lens = DeepLens(**kwargs)
-            lens.make_single_halo(config.halo_mass)
-
-            if config.substructure_type == SubstructureType.NO_SUBSTRUCTURE:
-                lens.make_no_sub()
-            elif config.substructure_type == SubstructureType.CDM:
-                lens.make_old_cdm()
-            elif config.substructure_type == SubstructureType.VORTEX:
-                lens.make_vortex(config.vortex_mass)
-
-            if config.model_config_name == SimModelConfig.MODEL_I:
-                lens.make_source_light()
-                lens.simple_sim()
-            elif config.model_config_name == SimModelConfig.MODEL_II:
-                lens.set_instrument("Euclid")
-                lens.make_source_light_mag()
-                lens.simple_sim_2()
-            elif config.model_config_name == SimModelConfig.MODEL_III:
-                # set_instrument('hst') no-ops upstream; configure the band
-                # directly (F160W + Gaussian PSF, mirroring the euclid branch).
-                from lenstronomy.SimulationAPI.ObservationConfig.HST import HST
-
-                lens.kwargs_single_band = HST(
-                    band="WFC3_F160W", psf_type="GAUSSIAN"
-                ).kwargs_single_band()
-                lens.make_source_light_mag()
-                lens.simple_sim_2()
-
-            images.append(np.asarray(lens.image_real))
+        for i in range(config.num_images):
+            if seed is None:
+                images.append(self._render_one(config, DeepLens))
+            else:
+                with _seeded_global_state(image_seed(seed, i)):
+                    images.append(self._render_one(config, DeepLens))
         return images
+
+    @staticmethod
+    def _render_one(config: SimConfig, DeepLens: type) -> np.ndarray:
+        """Render one image with the call sequence in the class docstring."""
+        kwargs = {
+            "H0": config.cosmology.H0,
+            "Om0": config.cosmology.Om0,
+            "Ob0": config.cosmology.Ob0,
+            "z_halo": config.z_halo,
+            "z_gal": config.z_source,
+        }
+        if config.axion_mass is not None:
+            kwargs["axion_mass"] = config.axion_mass
+
+        lens = DeepLens(**kwargs)
+        lens.make_single_halo(config.halo_mass)
+
+        if config.substructure_type == SubstructureType.NO_SUBSTRUCTURE:
+            lens.make_no_sub()
+        elif config.substructure_type == SubstructureType.CDM:
+            lens.make_old_cdm()
+        elif config.substructure_type == SubstructureType.VORTEX:
+            lens.make_vortex(config.vortex_mass)
+
+        if config.model_config_name == SimModelConfig.MODEL_I:
+            lens.make_source_light()
+            lens.simple_sim()
+        elif config.model_config_name == SimModelConfig.MODEL_II:
+            lens.set_instrument("Euclid")
+            lens.make_source_light_mag()
+            lens.simple_sim_2()
+        elif config.model_config_name == SimModelConfig.MODEL_III:
+            # set_instrument('hst') no-ops upstream; configure the band
+            # directly (F160W + Gaussian PSF, mirroring the euclid branch).
+            from lenstronomy.SimulationAPI.ObservationConfig.HST import HST
+
+            lens.kwargs_single_band = HST(
+                band="WFC3_F160W", psf_type="GAUSSIAN"
+            ).kwargs_single_band()
+            lens.make_source_light_mag()
+            lens.simple_sim_2()
+
+        return np.asarray(lens.image_real)
 
 
 class MockBackend:
@@ -130,10 +221,18 @@ class MockBackend:
     def __init__(self, seed: int = 0) -> None:
         self._seed = seed
 
-    def generate(self, config: SimConfig) -> list[np.ndarray]:
+    def generate(self, config: SimConfig, *, seed: int | None = None) -> list[np.ndarray]:
         n = _SHAPE_BY_MODEL[config.model_config_name]
-        rng = np.random.default_rng(self._seed)
-        return [self._one(config, n, rng) for _ in range(config.num_images)]
+        if seed is None:
+            # Unseeded: one stream from the constructor seed, as before #422.
+            rng = np.random.default_rng(self._seed)
+            return [self._one(config, n, rng) for _ in range(config.num_images)]
+        # Seeded: each image gets its own stream, so image i depends only on (seed, i).
+        # The mock uses its own Generator, never the global state, so nothing to restore.
+        return [
+            self._one(config, n, np.random.default_rng(image_seed(seed, i)))
+            for i in range(config.num_images)
+        ]
 
     def _one(self, config: SimConfig, n: int, rng: np.random.Generator) -> np.ndarray:
         yy, xx = np.mgrid[0:n, 0:n].astype(float)
@@ -165,10 +264,95 @@ class MockBackend:
         return (field * 4.0 + rng.normal(0, 1e-3, size=field.shape)).clip(min=0).astype(np.float64)
 
 
+def _unpack_stack(
+    raw: bytes, *, expected_count: int, expected_size: int
+) -> list[np.ndarray]:
+    """Decode and validate an ``(N, H, W)`` NumPy stack returned by the sandbox."""
+    arr = np.load(io.BytesIO(raw), allow_pickle=False)
+    if not isinstance(arr, np.ndarray):
+        close = getattr(arr, "close", None)
+        if callable(close):
+            close()
+        raise TypeError(
+            f"deeplense-docker output must be a single .npy array, got {type(arr).__name__}"
+        )
+    if arr.dtype.kind not in ("i", "u", "f"):
+        raise ValueError(
+            f"unsupported deeplense-docker output dtype {arr.dtype}: expected integer or floating array"
+        )
+    expected_shape = (expected_count, expected_size, expected_size)
+    if arr.ndim != 3 or arr.shape != expected_shape:
+        raise ValueError(
+            f"deeplense-docker output shape mismatch: expected {expected_shape}, got {arr.shape}"
+        )
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("deeplense-docker output contains non-finite values")
+    return [arr[i] for i in range(expected_count)]
+
+
+class DeepLensDockerBackend:
+    """Run ``DeepLenseSim`` inside the isolated ``dlens-lenstronomy`` container.
+
+    Uses a fixed, root-owned renderer script (``/opt/dlens/render_deeplense.py``)
+    and never executes caller-supplied Python inside the container.
+    """
+
+    name = "deeplense-docker"
+
+    def __init__(
+        self,
+        *,
+        sandbox: DockerSandbox | None = None,
+        image: str | None = None,
+        timeout: float = 300.0,
+    ) -> None:
+        _validate_timeout(timeout)
+        self._sandbox = sandbox if sandbox is not None else DockerSandbox(image=image)
+        self._timeout = timeout
+
+    def generate(self, config: SimConfig, *, seed: int | None = None) -> list[np.ndarray]:
+        if seed is not None and (
+            isinstance(seed, bool) or not isinstance(seed, int) or seed < 0
+        ):
+            raise ValueError(f"seed must be a non-negative integer, got {seed!r}")
+
+        n_px = _SHAPE_BY_MODEL[config.model_config_name]
+        estimated_bytes = (
+            config.num_images * n_px * n_px * _MAX_BYTES_PER_PIXEL
+            + _NPY_HEADER_ALLOWANCE
+        )
+        if estimated_bytes > _MAX_OUTPUT_BYTES:
+            raise ValueError(
+                f"requested stack ({config.num_images}x{n_px}x{n_px}, ~{estimated_bytes} bytes) "
+                f"exceeds sandbox {_MAX_OUTPUT_BYTES}-byte limit; request fewer images per call"
+            )
+
+        payload = config.model_dump(mode="json")
+        if seed is not None:
+            payload["seed"] = seed
+
+        result = self._sandbox.run_script(
+            _CONTAINER_RENDER_SCRIPT,
+            input_json=json.dumps(payload),
+            timeout=self._timeout,
+        )
+        if not result.ok or result.output is None:
+            detail = result.error or "no output produced"
+            stderr_tail = result.stderr.strip()[-2000:]
+            if stderr_tail:
+                detail = f"{detail}\n{stderr_tail}"
+            raise RuntimeError(f"deeplense-docker render failed: {detail}")
+
+        return _unpack_stack(
+            result.output, expected_count=config.num_images, expected_size=n_px
+        )
+
+
 def get_backend(name: str = "auto", *, seed: int = 0) -> SimBackend:
     """Return a backend by name.
 
     * ``"deeplense"`` — the real backend (raises if DeepLenseSim isn't importable).
+    * ``"deeplense-docker"`` — the real backend running inside Docker.
     * ``"mock"`` — the synthetic backend.
     * ``"auto"`` — the real backend if available, else the mock.
     """
@@ -183,6 +367,10 @@ def get_backend(name: str = "auto", *, seed: int = 0) -> SimBackend:
                 "or use the mock backend."
             )
         return DeepLensBackend()
+    if name == "deeplense-docker":
+        return DeepLensDockerBackend()
     if name == "auto":
         return DeepLensBackend() if deeplense_available() else MockBackend(seed=seed)
-    raise ValueError(f"Unknown backend: {name!r} (expected auto | deeplense | mock)")
+    raise ValueError(
+        f"Unknown backend: {name!r} (expected auto | deeplense | deeplense-docker | mock)"
+    )

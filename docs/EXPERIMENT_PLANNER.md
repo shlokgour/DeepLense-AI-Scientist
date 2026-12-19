@@ -79,6 +79,22 @@ experiments should answer.
 (`predictions`/`probabilities`/`true_labels`) are excluded; the planner reasons over
 aggregate metrics. Full arrays stay in `ExperimentState` (code-side, authoritative).
 
+## Opt-in diagnostic context
+
+The planner also supports an optional `include_diagnostics=True` mode on
+`ExperimentPlanner` (and `ReActPlannerStrategy`), disabled by default. When disabled,
+default planner prompts, payloads, and deterministic stop guards remain unchanged. When
+enabled, the planner receives an additive `diagnostic_summary` covering current metrics,
+bounded recent metric trends, non-causal prior configuration diffs, and active runtime
+loop thresholds (`loop_context` when run via `ExperimentLoop`), along with guidance on
+interpreting those fields.
+
+On the CLI, pass `--planner-diagnostics` to `scripts/run_experiment_loop.py` (which
+records top-level `"include_diagnostics"` in the trajectory JSON) or
+`scripts/run_planner_reliability_v2.py` (which records `"include_diagnostics"` and
+defaults to `docs/agent_reliability/e1_planner_v2_diagnostics.json` unless `--out` is
+provided).
+
 ## Combined design (added 2026-07-25, per Michael)
 
 The planner now has TWO cooperating stages:
@@ -87,7 +103,10 @@ The planner now has TWO cooperating stages:
    generates ~10 buildable candidates -> LLM-as-judge takes the top-4 -> short REAL
    training ranks them -> code-side pruning keeps the best (one optional refinement
    round of variants). Candidates are constrained to the torch backend's buildable
-   space (`resnet`/`cnn` with typed depths/widths) and validated code-side.
+   space (`resnet`/`cnn` with typed depths/widths) and validated code-side. A
+   candidate without `depths` is dropped (listed in `dropped_unbuildable`) unless
+   it is a `resnet`/`cnn` named after a preset (`resnet18`, `resnet34`), because
+   it would train a default-size model under a name that doesn't describe it.
 2. **Closed-loop hyperparameter tuning** (this document's ReAct loop) then tunes
    the winning architecture.
 
@@ -120,6 +139,16 @@ config, or that changes the built model (for example preset `resnet18` ->
 `resnet34`), still trains a new run. Making a name-only change take effect on a
 searched spec is a separate design question (see the open item on routing
 `design_model` below).
+
+## Names that are not a preset
+
+Without explicit `depths`, a `cnn`/`resnet` spec is built from the preset named by
+`name` (`resnet18` or `resnet34`), and `build_model` falls back to resnet18's blocks
+for any other name. A decision that changes the name to something else (for example
+`resnet50` or `resnet-34`) would therefore train a resnet18 and record it under the
+requested name. The loop ends with a `[loop guard]` decision instead, also when the
+same decision changes the training config. A custom name set by the caller on the
+starting spec is not checked.
 
 ## Open items (for discussion)
 

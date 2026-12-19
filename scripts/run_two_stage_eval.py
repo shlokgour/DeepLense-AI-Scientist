@@ -30,12 +30,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import Counter
 import json
 import os
 import platform
 import subprocess
 import sys
 import time
+
+from dlens.config import _env
 
 
 def _prompt_table() -> dict[str, dict]:
@@ -88,7 +91,7 @@ async def main() -> int:
     p.add_argument("--out-dir", required=True)
     p.add_argument("--prompts", required=True,
                    help="Comma list of prompt names (see dlens.data.sim_prompts / eval_prompts)")
-    p.add_argument("--model", default=os.environ.get("DLENS_LLM", "gpt-5.2"))
+    p.add_argument("--model", default=_env("DLENS_LLM") or "gpt-5.2")
     p.add_argument("--max-extraction-retries", type=int, default=3)
     p.add_argument("--max-codegen-passes", type=int, default=2)
     p.add_argument("--max-codegen-retries", type=int, default=3)
@@ -96,6 +99,8 @@ async def main() -> int:
     p.add_argument("--offline", action="store_true",
                    help="Scripted models + LocalSandbox: plumbing check only, no LLM/Docker.")
     args = p.parse_args()
+    if args.max_codegen_passes < 1:
+        p.error("--max-codegen-passes must be at least 1")
 
     from dlens.agents._param_extraction import ParamExtractionAgent
     from dlens.agents._simulation_codegen import SimulationCodegenAgent
@@ -107,6 +112,15 @@ async def main() -> int:
     unknown = [n for n in names if n not in table]
     if unknown:
         print(f"unknown prompt name(s): {unknown}\nknown: {sorted(table)}", file=sys.stderr)
+        return 2
+
+    # Reject empty or repeated names before any output or agent work can start.
+    duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
+    if not names:
+        print("--prompts must contain at least one prompt name", file=sys.stderr)
+        return 2
+    if duplicates:
+        print(f"duplicate prompt name(s): {duplicates}", file=sys.stderr)
         return 2
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -205,7 +219,8 @@ async def main() -> int:
         # Final accepted program, plus EVERY pass including ones L3 rejected —
         # a rejected program is the evidence that L3 catches what L1 does not.
         if cg and cg.code:
-            with open(os.path.join(args.out_dir, f"{name}.generated.py"), "w") as fh:
+            with open(os.path.join(args.out_dir, f"{name}.generated.py"), "w",
+                      encoding="utf-8", newline="\n") as fh:
                 fh.write(cg.code)
         record["codegen_pass_log"] = [
             {k: v for k, v in rec.model_dump().items() if k != "code"}
@@ -214,7 +229,7 @@ async def main() -> int:
         for rec in res.codegen_pass_log:
             if rec.code and not rec.accepted:
                 path = os.path.join(args.out_dir, f"{name}.pass{rec.pass_index}.REJECTED.py")
-                with open(path, "w") as fh:
+                with open(path, "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(rec.code)
 
         v = res.param_validation

@@ -18,6 +18,7 @@ Stop conditions (code-side guards, besides the planner's own report/stop):
   * val accuracy stops improving for ``patience`` consecutive iterations
   * ``max_iterations`` budget reached
   * the planner proposes params that fail validation (e.g. ``dropout`` >= 1)
+  * the planner asks for an architecture name that is not a known preset
 
 A closed gap only counts as convergence if validation accuracy is acceptable.
 An intervention can close the gap by *destroying* the model — e.g. early
@@ -42,10 +43,11 @@ from dlens.schemas._experiment import (
     PlannerAction,
     PlannerDecision,
 )
-from dlens.schemas._model_design import ArchitectureSpec, TrainingConfig
+from dlens.schemas._model_design import ArchFamily, ArchitectureSpec, TrainingConfig
 from dlens.tools._analysis import compute_analysis
 from dlens.tools._inference import InferBackend
-from dlens.tools._training import TrainBackend
+from dlens.tools._torch_backends import _BLOCKS_BY_NAME
+from dlens.tools._training import TrainBackend, TrainingDivergedError
 
 _TERMINAL = {PlannerAction.REPORT, PlannerAction.STOP}
 # Typed knobs the planner may change (validated on application).
@@ -54,6 +56,21 @@ _CFG_KEYS = (
     "loss", "optimizer", "learning_rate", "batch_size", "epochs", "weight_decay",
     "lr_scheduler", "dropout", "augment", "early_stop_patience",
 )
+
+
+def _validate_threshold(
+    name: str,
+    value: float,
+    *,
+    lower: float | None = None,
+    upper: float | None = None,
+) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    if lower is not None and value < lower:
+        raise ValueError(f"{name} must be >= {lower}, got {value!r}")
+    if upper is not None and value > upper:
+        raise ValueError(f"{name} must be <= {upper}, got {value!r}")
 
 
 @runtime_checkable
@@ -98,9 +115,18 @@ class ExperimentLoop:
     ) -> ExperimentState:
         if isinstance(patience, bool) or patience < 1:
             raise ValueError(f"patience must be >= 1, got {patience!r}")
+        _validate_threshold("gap_threshold", gap_threshold)
+        _validate_threshold("min_val_delta", min_val_delta, lower=0.0)
+        _validate_threshold("min_val_above_chance", min_val_above_chance, lower=0.0)
+        _validate_threshold("max_val_regression", max_val_regression, lower=0.0)
+        if min_val_accuracy is not None:
+            _validate_threshold(
+                "min_val_accuracy", min_val_accuracy, lower=0.0, upper=1.0
+            )
         state = ExperimentState(hypothesis=hypothesis, max_iterations=max_iterations)
         arch, cfg = architecture, training_config
         best_val, no_improve = -1.0, 0
+        peak_val = -1.0
 
         # Convergence floor for validation accuracy. Default: chance level for the
         # class count plus a margin — a classifier within `min_val_above_chance` of
@@ -119,7 +145,23 @@ class ExperimentLoop:
                   f"augment={cfg.augment} wd={cfg.weight_decay} epochs={cfg.epochs} "
                   f"es_patience={cfg.early_stop_patience} ===", flush=True)
 
-            tr = self.train_backend.train(train_ref, arch, cfg)
+            try:
+                tr = self.train_backend.train(train_ref, arch, cfg)
+            except TrainingDivergedError as exc:
+                if not state.runs:
+                    raise
+                prev_run = state.runs[-1]
+                prev_decision = prev_run.planner_decision
+                params = prev_decision.updated_params if prev_decision is not None else {}
+                print(f"    [guard] training diverged — {exc}", flush=True)
+                prev_run.planner_decision = PlannerDecision(
+                    action=PlannerAction.REPORT,
+                    rationale=f"[loop guard] training diverged on the config from planner "
+                              f"decision {params} ({exc}).",
+                    source="loop_guard",
+                    planner_decision=prev_decision,
+                )
+                break
             ir = self.infer_backend.infer(tr.weights_path, val_ref)
             ar = compute_analysis(ir, val_ref.class_names)
             run = ExperimentRun(
@@ -136,7 +178,8 @@ class ExperimentLoop:
                   flush=True)
 
             # --- code-side stop guards (recorded as loop-guard decisions) ---
-            prev_best = best_val
+            # Every gain counts for regression, even if it does not reset patience.
+            peak_val = max(peak_val, val_acc)
             if val_acc > best_val + min_val_delta:
                 best_val, no_improve = val_acc, 0
             else:
@@ -146,7 +189,8 @@ class ExperimentLoop:
             # collapse (val at/near chance) or a large regression against the best
             # val accuracy seen so far — both mean the intervention did harm.
             collapsed = val_acc < val_floor
-            regressed = prev_best >= 0.0 and (prev_best - val_acc) > max_val_regression
+            # Allow subtraction roundoff when the drop is exactly at the limit.
+            regressed = peak_val >= 0.0 and (peak_val - val_acc) > max_val_regression + 1e-9
 
             guard: Optional[str] = None
             if abs(gap) <= gap_threshold and not (collapsed or regressed):
@@ -158,8 +202,8 @@ class ExperimentLoop:
                 why = (
                     f"val {val_acc:.4f} below floor {val_floor:.3f} (chance {chance:.3f})"
                     if collapsed
-                    else f"val {val_acc:.4f} regressed {prev_best - val_acc:.4f} from best "
-                         f"{prev_best:.4f} (limit {max_val_regression})"
+                    else f"val {val_acc:.4f} regressed {peak_val - val_acc:.4f} from best "
+                         f"{peak_val:.4f} (limit {max_val_regression})"
                 )
                 print(f"    [guard] absolute gap {abs(gap):.3f} <= {gap_threshold} "
                       f"but {why} — "
@@ -173,12 +217,33 @@ class ExperimentLoop:
 
             if guard is not None:
                 run.planner_decision = PlannerDecision(
-                    action=PlannerAction.REPORT, rationale=f"[loop guard] {guard}"
+                    action=PlannerAction.REPORT,
+                    rationale=f"[loop guard] {guard}",
+                    source="loop_guard",
                 )
                 break
 
             # --- REASON: one concrete change from the strategy ---
-            decision = await self.strategy.decide(state)
+            decide_with_context = getattr(self.strategy, "decide_with_context", None)
+            if callable(decide_with_context) and bool(
+                getattr(self.strategy, "include_diagnostics", False)
+            ):
+                loop_context = {
+                    "gap_threshold": gap_threshold,
+                    "val_floor": val_floor,
+                    "patience": patience,
+                    "no_improve": no_improve,
+                    "min_val_delta": min_val_delta,
+                    "max_val_regression": max_val_regression,
+                }
+                decision = await decide_with_context(state, loop_context)
+            else:
+                decision = await self.strategy.decide(state)
+            # Attribute decisions to the strategy, never to a model-supplied source.
+            is_random = getattr(self.strategy, "decision_source", None) == "random_search"
+            source = "random_search" if is_random else "planner"
+            if decision.source != source:
+                decision = decision.model_copy(update={"source": source})
             run.planner_decision = decision
             print(f"    planner[{self.strategy.name}]: {decision.action.value} "
                   f"{decision.updated_params}\n    reasoning: {decision.rationale[:300]}",
@@ -202,6 +267,8 @@ class ExperimentLoop:
                     action=PlannerAction.REPORT,
                     rationale=f"[loop guard] planner proposed invalid params "
                               f"{decision.updated_params} ({problems}).",
+                    source="loop_guard",
+                    planner_decision=decision,
                 )
                 break
 
@@ -219,6 +286,25 @@ class ExperimentLoop:
                               f"leaves the training config and the built architecture "
                               f"unchanged ({why}), so retraining would reproduce the "
                               f"previous run.",
+                    source="loop_guard",
+                    planner_decision=decision,
+                )
+                break
+
+            # A new `name` that is not a preset would train resnet18's blocks
+            # (build_model's fallback) but record them under the requested name.
+            if arch.name != prev_arch.name and _is_unknown_preset(arch):
+                why = (f"unknown preset {arch.name!r} (known: "
+                       f"{', '.join(_BLOCKS_BY_NAME)})")
+                print(f"    [guard] {why} — not training.", flush=True)
+                run.planner_decision = PlannerDecision(
+                    action=PlannerAction.REPORT,
+                    rationale=f"[loop guard] planner decision {decision.updated_params} "
+                              f"asks for an {why}; build_model would fall back to "
+                              f"resnet18's blocks and the run would be recorded under "
+                              f"the wrong name.",
+                    source="loop_guard",
+                    planner_decision=decision,
                 )
                 break
 
@@ -284,6 +370,18 @@ def _apply(
         arch = ArchitectureSpec(**{**arch.model_dump(), **arch_updates})
     if cfg_updates:
         cfg = TrainingConfig(**{**cfg.model_dump(), **cfg_updates})
+        # The schema allows "mse" for other callers, but the loop only trains
+        # classifiers and the torch backend rejects any other loss mid-loop.
+        if "loss" in cfg_updates and cfg.loss != "cross_entropy":
+            raise ValidationError.from_exception_data(
+                "TrainingConfig",
+                [{
+                    "type": "literal_error",
+                    "loc": ("loss",),
+                    "input": cfg.loss,
+                    "ctx": {"expected": "'cross_entropy' (the loop only trains classifiers)"},
+                }],
+            )
     return arch, cfg
 
 
@@ -320,6 +418,15 @@ def _split_params(params: dict) -> tuple[dict, dict, list[str]]:
         else:
             ignored.append(key)
     return arch_updates, cfg_updates, ignored
+
+
+def _is_unknown_preset(arch: ArchitectureSpec) -> bool:
+    """True if ``build_model`` would look up ``arch.name`` as a preset and not find it."""
+    return (
+        arch.family in (ArchFamily.CNN, ArchFamily.RESNET)
+        and arch.depths is None
+        and arch.name.lower() not in _BLOCKS_BY_NAME
+    )
 
 
 def _no_effect_reason(

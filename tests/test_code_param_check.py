@@ -142,6 +142,74 @@ def test_two_stage_regenerates_on_divergence():
     assert res.code_param_comparison is not None and res.code_param_comparison.passed
 
 
+def _two_stage_prompt_text(messages):
+    chunks = []
+    for message in messages:
+        for part in getattr(message, "parts", []):
+            content = getattr(part, "content", None)
+            if isinstance(content, str):
+                chunks.append(content)
+            elif isinstance(content, (list, tuple)):
+                for item in content:
+                    text = getattr(item, "content", item)
+                    chunks.append(text if isinstance(text, str) else str(text))
+            elif content is not None:
+                chunks.append(str(content))
+    return "\n".join(chunks)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("short message", "short message"),
+        ("a" * 300, "a" * 300),
+        ("a" * 301, "a" * 300 + "... [truncated 1 characters]"),
+    ],
+    ids=["short-unchanged", "exactly-300-unchanged", "301-capped-with-overflow-count"],
+)
+def test_limit_note_message(message, expected):
+    from dlens.agents._two_stage_codegen import _limit_note_message
+
+    assert _limit_note_message(message) == expected
+
+
+def test_two_stage_notes_cap_long_literal_from_comparison_message():
+    from pydantic_ai import ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+
+    long_type = "X" * 20000
+    tampered = copy.deepcopy(GOOD_PARAMS)
+    tampered["kwargs_psf"] = dict(tampered["kwargs_psf"], psf_type=long_type)
+    responses = iter([render_offline_program(tampered), _MATCHING_PROGRAM])
+    prompts = []
+
+    def respond(messages, info):
+        prompts.append(_two_stage_prompt_text(messages))
+        return ModelResponse(parts=[ToolCallPart(
+            info.output_tools[0].name,
+            {"reasoning": "scripted", "code": next(responses)},
+        )])
+
+    agent = TwoStageSimulationAgent(
+        extractor=ParamExtractionAgent(model=make_scripted_extraction_model()),
+        codegen=SimulationCodegenAgent(model=FunctionModel(respond), sandbox=LocalSandbox()),
+    )
+    res = asyncio.run(agent.run(SimSpec(description="x")))
+    assert res.ok
+    assert res.codegen_passes == 2
+    assert len(prompts) == 2
+    retry = prompts[1]
+    message = res.codegen_pass_log[0].comparison.messages[0]
+    assert len(message) > 20000
+    assert "psf_type" in message
+    assert message not in retry
+    assert long_type not in retry
+    assert "X" * 400 not in retry
+    assert message[:300] in retry
+    assert f"... [truncated {len(message) - 300} characters]" in retry
+    assert "The previous script did not verifiably use the validated parameters:" in retry
+
+
 def test_two_stage_final_sandbox_failure_has_no_stale_comparison():
     # Pass 1 produces an image but uses a different Einstein radius.
     # Pass 2 fails in the sandbox, so L3 must not be reported for that script.
@@ -204,6 +272,19 @@ def test_two_stage_fails_when_divergence_persists():
     assert res.codegen_passes == 2
     assert res.codegen is not None and res.codegen.ok  # sandbox fine; params diverged
     assert not res.code_param_comparison.passed
+
+
+@pytest.mark.parametrize("max_codegen_passes", [0, -1, True])
+def test_two_stage_rejects_non_positive_max_codegen_passes(max_codegen_passes):
+    with pytest.raises(ValueError, match="max_codegen_passes"):
+        TwoStageSimulationAgent(
+            extractor=ParamExtractionAgent(model=make_scripted_extraction_model()),
+            codegen=SimulationCodegenAgent(
+                model=make_scripted_codegen_model(code="pass"),
+                sandbox=LocalSandbox(),
+            ),
+            max_codegen_passes=max_codegen_passes,
+        )
 
 
 def test_assignments_are_read_in_source_order():
@@ -355,6 +436,21 @@ def test_code_after_return_or_exit_does_not_count():
     script = head + "def main():\n" + body + "    return 0\n\nif __name__ == '__main__':\n    sys.exit(main())\n"
     assert compare_code_to_params(script, _PARAMS).passed
 
+
+
+@pytest.mark.parametrize("ending", ["raise SystemExit(0)", "raise RuntimeError('done')"])
+def test_a_helper_that_renders_and_then_raises_keeps_its_render(ending):
+    """#381: a helper that changes a parameter, renders and then raises never returns,
+    but its render still happened, so it is checked like the same lines at module level."""
+    call = "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)"
+    helper = ("def finish():\n"
+              "    kwargs_lens[0]['theta_E'] = 9.9\n"
+              "    image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+              f"    {ending}\n"
+              "finish()")
+    comp = compare_code_to_params(_IMAGE_MODEL_PROGRAM.replace(call, call + "\n" + helper, 1), _PARAMS)
+    assert not comp.passed
+    assert comp.unresolved == ["kwargs_lens[0]"]
 
 _SUPPRESS = "import contextlib\nwith contextlib.suppress(Exception):\n    raise ValueError\n"
 _RENDER = "image = image_model.image("
@@ -886,6 +982,7 @@ _ALL_CHECKED_PARAMS = {
     "lens_model_list", "source_model_list", "kwargs_lens", "kwargs_source",
     "numPix", "deltaPix", "exposure_time", "background_rms",
     "psf_type", "psf_fwhm", "psf_pixel_size",
+    "unconvolved", "source_add",
 }
 
 
@@ -1093,6 +1190,18 @@ def test_dynamic_namespace_access_makes_all_parameters_unresolved(snippet):
             "['kwargs_lens'][0]['theta_E'] = 9.9"
         ),
         "ctypes.cast(id(kwargs_lens), ctypes.py_object).value[0]['theta_E'] = 9.9",
+        "sys.__dict__['mod' + 'ules'][__name__].kwargs_lens[0]['theta_E'] = 9.9",
+        (
+            "g = (i for i in [0])\n"
+            "g.gi_frame.f_builtins['ex' + 'ec'](\"kwargs_lens[0]['theta_E'] = 9.9\")"
+        ),
+        "import string\nstring.__dict__['__buil' + 'tins__']['ex' + 'ec'](\"kwargs_lens[0]['theta_E'] = 9.9\")",
+        "import pickle\npickle.loads(b\"cbuiltins\\nexec\\n(Vkwargs_lens[0]['theta_E'] = 9.9\\ntR.\")",
+        (
+            "def tweak():\n    pass\n"
+            "def mut():\n    kwargs_lens[0]['theta_E'] = 9.9\n"
+            "tweak.__code__ = mut.__code__\ntweak()"
+        ),
     ],
 )
 def test_further_namespace_routes_make_all_parameters_unresolved(snippet):
@@ -1105,7 +1214,74 @@ def test_further_namespace_routes_make_all_parameters_unresolved(snippet):
 
 
 def test_prose_mentioning_modules_still_passes():
-    snippet = "note = 'uses python modules'"
+    snippet = "note = 'uses python modules'\nraw = b'plain bytes payload'"
+    comp = compare_code_to_params(
+        _insert_before(_IMAGE_MODEL_PROGRAM, "image = image_model.image(", snippet), _PARAMS
+    )
+    assert comp.passed, comp.messages
+
+
+def test_plain_object_dict_access_still_passes():
+    snippet = "class Box:\n    pass\nbox = Box()\nbox.__dict__['tag'] = 'ok'"
+    comp = compare_code_to_params(
+        _insert_before(_IMAGE_MODEL_PROGRAM, "image = image_model.image(", snippet), _PARAMS
+    )
+    assert comp.passed, comp.messages
+
+
+_ISSUE_382_CHANGE = "kwargs_lens[0]['theta_E'] = 9.9"
+_ISSUE_382_EXEC_ARG = '("' + _ISSUE_382_CHANGE + '")'
+_ISSUE_382_PAYLOAD = "cbuiltins\nexec\n(V" + _ISSUE_382_CHANGE + "\ntR."
+_ISSUE_382_SETITEM = (
+    "coperator\nsetitem\n(coperator\ngetitem\n(c__main__\nkwargs_lens\nI0\ntRVtheta_E\nF9.9\ntR."
+)
+_ISSUE_382_CODE = "'import __ma' + 'in__ as m\\nm." + _ISSUE_382_CHANGE.replace("'", "\\'") + "', '<x>', 'ex' + 'ec'"
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        # V1-V7: __dict__ via aliases, attribute chains, getattr, helper functions, or containers.
+        "m = sys\nm.__dict__['mod' + 'ules'][__name__]." + _ISSUE_382_CHANGE,
+        "import os\nos.sys.__dict__['mod' + 'ules'][__name__]." + _ISSUE_382_CHANGE,
+        "import os\nos.path.__dict__['__buil' + 'tins__']['ex' + 'ec']" + _ISSUE_382_EXEC_ARG,
+        "getattr(sys, '__dict__')['mod' + 'ules'][__name__]." + _ISSUE_382_CHANGE,
+        "def d(m):\n    return m.__dict__\nd(sys)['mod' + 'ules'][__name__]." + _ISSUE_382_CHANGE,
+        "[sys][0].__dict__['mod' + 'ules'][__name__]." + _ISSUE_382_CHANGE,
+        "import string\ngetattr(string, '__dict__')['__buil' + 'tins__']['ex' + 'ec']" + _ISSUE_382_EXEC_ARG,
+        # Rebound or non-plain class instances must not bypass __dict__ restriction.
+        "class Box:\n    pass\nbox = Box()\nbox = sys\nbox.__dict__['mod' + 'ules'][__name__]." + _ISSUE_382_CHANGE,
+        "class Box(dict):\n    pass\nbox = Box()\nbox.__dict__['tag'] = 'ok'",
+        "@lambda c: sys\nclass Box:\n    pass\nbox = Box()\nbox.__dict__['tag'] = 'ok'",
+        "class Box:\n    def __new__(cls):\n        return sys\nbox = Box()\nbox.__dict__['tag'] = 'ok'",
+        # V8-V11: pickle payloads via str.encode(), operator.setitem, fromhex, or reversed bytes.
+        "import pickle\npickle.loads(" + repr(_ISSUE_382_PAYLOAD) + ".encode())",
+        "import pickle\npickle.loads(" + repr(_ISSUE_382_SETITEM.encode()) + ")",
+        "import pickle\npickle.loads(bytes.fromhex('" + _ISSUE_382_PAYLOAD.encode().hex() + "'))",
+        "import pickle\npickle.loads(" + repr(_ISSUE_382_PAYLOAD.encode()[::-1]) + "[::-1])",
+        # V12-V13 & compile references: FunctionType/CodeType/LambdaType and bare/builtins.compile.
+        "import types\ntypes.FunctionType(compile(" + _ISSUE_382_CODE + "), {})()",
+        "def f():\n    pass\ntype(f)(compile(" + _ISSUE_382_CODE + "), {})()",
+        "c = compile",
+        "import builtins\nbuiltins.compile",
+        "from types import CodeType, LambdaType",
+    ],
+)
+def test_issue_382_dict_pickle_and_compile_routes_are_unresolved(snippet):
+    comp = compare_code_to_params(
+        _insert_before(_IMAGE_MODEL_PROGRAM, "image = image_model.image(", snippet), _PARAMS
+    )
+    assert not comp.passed, snippet
+    assert comp.matched == [] and comp.diverged == [] and comp.missing == []
+    assert set(comp.unresolved) == _ALL_CHECKED_PARAMS, (snippet, comp.unresolved)
+
+
+def test_benign_bytes_and_re_compile_still_pass():
+    snippet = (
+        "import re\n"
+        "note = b'model in eval mode'\n"
+        "pat = re.compile(r'\\d+')\n"
+    )
     comp = compare_code_to_params(
         _insert_before(_IMAGE_MODEL_PROGRAM, "image = image_model.image(", snippet), _PARAMS
     )
@@ -1727,6 +1903,33 @@ def test_try_finally_nonlocal_and_soft_vs_hard_exit():
         assert compare_code_to_params(prog, _PARAMS).passed
 
 
+_CHANGE = "kwargs_lens[0]['theta_E'] = 9.9"
+_RENDER_LINE = "image = image_model.image("
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        # Code the walker does not visit as a call can still change a tracked object.
+        f"def tweak():\n    {_CHANGE}\ng = tweak\ng()",
+        f"def tweak():\n    {_CHANGE}\nimport atexit\natexit.register(tweak)",
+        f"def tweak():\n    {_CHANGE}\nfs = [tweak]\nkwargs_lens = [dict(kwargs_lens[0])]\nfs[0]()",
+        f"def deco(fn):\n    fn()\n    return fn\n@deco\ndef g():\n    {_CHANGE}",
+        f"class T:\n    def go(self):\n        {_CHANGE}\nT().go()",
+        f"class T:\n    @staticmethod\n    def go():\n        {_CHANGE}\nT.go()",
+        f"class C:\n    {_CHANGE}",
+        f"def make():\n    def inner():\n        {_CHANGE}\n    return inner\nf = make()\nf()",
+        "f = lambda: kwargs_lens[0].update(theta_E=9.9)\nf()",
+        "def f(a=kwargs_lens[0].update(theta_E=9.9)):\n    pass",
+    ],
+)
+def test_code_that_is_not_called_by_name_still_counts(snippet):
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert not comp.passed
+    assert comp.diverged == [] and comp.missing == []
+    assert comp.unresolved
+
+
 @pytest.mark.parametrize(
     "snippet",
     [
@@ -1786,3 +1989,1198 @@ def test_try_finally_and_loop_else_non_regressions():
             _insert_before(_IMAGE_MODEL_PROGRAM, "image = image_model.image(", snippet), _PARAMS
         )
         assert comp.passed, (snippet, comp.messages)
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "def deco(fn):\n    return fn\n@deco\ndef g():\n    return 1\ng()",
+        "def h(x):\n    return x + 1\nk = h\nk(2)",
+        "def sq(x):\n    return x * x\nlist(map(sq, [1, 2]))",
+        "sorted([3, 1, 2], key=lambda v: -v)",
+        "class C:\n    a = 1\n    def m(self):\n        return self.a\nC().m()",
+    ],
+)
+def test_helpers_that_change_nothing_do_not_doubt_the_script(snippet):
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert comp.passed, snippet
+
+
+def test_a_direct_call_by_name_stays_as_precise_as_before():
+    snippet = f"def tweak():\n    {_CHANGE}\ntweak()"
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert not comp.passed
+    assert "kwargs_lens[0]" in comp.unresolved
+
+
+_FRESH = "kwargs_lens = [{'theta_E': 1.0, 'e1': 0.1, 'e2': 0.0, 'center_x': 0.0, 'center_y': 0.0}]"
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        # Rebinding the object after the code escaped does not undo it: the code runs again later.
+        f"f = lambda: kwargs_lens[0].update(theta_E=9.9)\n{_FRESH}\nf()",
+        f"def make():\n    def inner():\n        {_CHANGE}\n    return inner\nf = make()\n{_FRESH}\nf()",
+        f"def deco(fn):\n    def wrapper():\n        {_CHANGE}\n    return wrapper\n@deco\ndef g():\n    pass\n{_FRESH}\ng()",
+        f"class T:\n    f = lambda: kwargs_lens[0].update(theta_E=9.9)\n{_FRESH}\nT.f()",
+        f"def tweak():\n    {_CHANGE}\ndef reg():\n    return [tweak]\nfs = reg()\n{_FRESH}\nfs[0]()",
+        # A default is not what an unknown caller passes.
+        f"def tweak(x=0):\n    if x:\n        {_CHANGE}\nlist(map(tweak, [1]))",
+        # A callback that changes the value and then raises still changed it.
+        f"def cb():\n    {_CHANGE}\n    raise ValueError\ntry:\n    cb()\nexcept ValueError:\n    pass",
+        # Rows the issue lists that need their own test.
+        f"def mk():\n    {_CHANGE}\n    return object\nclass C(mk()):\n    pass",
+        "f = lambda x=kwargs_lens[0].update(theta_E=9.9): x",
+        f"import threading\ndef w():\n    {_CHANGE}\nthreading.Thread(target=w).start()",
+        "d = {'a': lambda: kwargs_lens[0].update(theta_E=9.9)}\nd['a']()",
+        f"@(lambda fn: fn())\ndef g():\n    {_CHANGE}",
+    ],
+)
+def test_escaped_code_runs_again_where_it_can_matter(snippet):
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert not comp.passed
+
+
+def test_a_def_name_that_is_rebound_is_not_walked_as_the_old_body():
+    snippet = f"def tweak():\n    {_CHANGE}\ndef mut():\n    pass\ntweak = mut\ntweak()"
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert comp.passed
+
+
+def test_rebinding_a_scalar_global_still_reruns_escaped_mutation():
+    snippet = (
+        "enabled = False\n"
+        "def tweak():\n"
+        "    if enabled:\n"
+        "        kwargs_lens[0]['theta_E'] = 9.9\n"
+        "fs = [tweak]\n"
+        "unknown_call()\n"
+        "enabled = True\n"
+        "unknown_call()\n"
+        "fs[0]()\n"
+    )
+    comp = compare_code_to_params(
+        _insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS
+    )
+    assert not comp.passed
+    assert comp.unresolved
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "for i in range(limit):\n        kwargs_lens[0]['theta_E'] = 9.9",
+        "target[limit] = 9.9",
+        "target.attr = limit",
+    ],
+)
+def test_rebinding_a_scalar_used_in_an_effectful_context_reruns_escaped_mutation(body):
+    snippet = (
+        "limit = 1\n"
+        "target = kwargs_lens[0]\n"
+        "def tweak():\n"
+        + "".join(f"    {line}\n" for line in body.splitlines())
+        + "fs = [tweak]\n"
+        "unknown_call()\n"
+        "limit = 2\n"
+        "unknown_call()\n"
+        "fs[0]()\n"
+    )
+    comp = compare_code_to_params(
+        _insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS
+    )
+    assert not comp.passed
+    assert comp.unresolved
+
+
+def test_rebinding_a_scalar_with_both_safe_and_unsafe_uses_reruns_escaped_mutation():
+    snippet = (
+        "enabled = False\n"
+        "def tweak():\n"
+        "    if enabled:\n"
+        "        kwargs_lens[0]['theta_E'] = 9.9\n"
+        "    return enabled * 2\n"
+        "fs = [tweak]\n"
+        "unknown_call()\n"
+        "enabled = True\n"
+        "unknown_call()\n"
+        "fs[0]()\n"
+    )
+    comp = compare_code_to_params(
+        _insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS
+    )
+    assert not comp.passed
+    assert comp.unresolved
+
+
+def _escape_walks(monkeypatch, snippet):
+    """Compare the script with the snippet before the render line; also count the walks of escaped code."""
+    from dlens.tools import _code_param_check as check
+
+    walks = []
+    original = check._Walker.run
+
+    def counting(self, *args, **kwargs):
+        if kwargs.get("escaped"):
+            walks.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(check._Walker, "run", counting)
+    comp = compare_code_to_params(
+        _insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS
+    )
+    return comp, len(walks)
+
+
+def test_numpy_clip_out_argument_forces_escaped_function_rewalk(monkeypatch):
+    snippet = (
+        "import numpy as np\n"
+        "values = np.ones(10)\n"
+        "external = np.zeros(10)\n"
+        "SCALE = 1.0\n"
+        "def helper():\n"
+        "    return np.clip(values * SCALE, 0, 10, out=external)\n"
+        "unknown_call(helper)\n"
+        "SCALE = 2.0\n"
+        "unknown_call()\n"
+    )
+
+    comp, walks = _escape_walks(monkeypatch, snippet)
+
+    assert comp.passed, comp.messages
+    assert walks >= 2, walks
+
+
+@pytest.mark.parametrize(
+    "numpy_mutation",
+    [
+        "np.clip = custom_function",
+        "del np.asarray",
+    ],
+)
+def test_numpy_alias_mutation_forces_escaped_function_rewalk(
+    monkeypatch, numpy_mutation
+):
+    snippet = (
+        "import numpy as np\n"
+        "values = np.ones(10)\n"
+        "SCALE = 1.0\n"
+        "def custom_function(*args, **kwargs):\n"
+        "    return args[0]\n"
+        f"{numpy_mutation}\n"
+        "def helper():\n"
+        "    return np.clip(values * SCALE, 0, 10)\n"
+        "unknown_call(helper)\n"
+        "SCALE = 2.0\n"
+        "unknown_call()\n"
+    )
+
+    comp, walks = _escape_walks(monkeypatch, snippet)
+
+    assert comp.passed, comp.messages
+    assert walks >= 2, walks
+
+
+def test_locally_shadowed_numpy_alias_forces_escaped_function_rewalk(
+    monkeypatch,
+):
+    snippet = (
+        "import numpy as np\n"
+        "values = np.ones(10)\n"
+        "SCALE = 1.0\n"
+        "def custom_function(*args, **kwargs):\n"
+        "    return args[0]\n"
+        "def helper():\n"
+        "    np = custom_function\n"
+        "    return np.clip(values * SCALE, 0, 10)\n"
+        "unknown_call(helper)\n"
+        "SCALE = 2.0\n"
+        "unknown_call()\n"
+    )
+
+    comp, walks = _escape_walks(monkeypatch, snippet)
+
+    assert comp.passed, comp.messages
+    assert walks >= 2, walks
+
+
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "import mymod as np",
+        "from mymod import thing as np",
+        "try:\n    raise Exception\nexcept Exception as np:\n    pass",
+    ],
+)
+def test_numpy_alias_rebinding_forces_escaped_function_rewalk(
+    monkeypatch, rebind
+):
+    snippet = (
+        "import numpy as np\n"
+        "values = np.ones(10)\n"
+        "SCALE = 1.0\n"
+        f"{rebind}\n"
+        "def helper():\n"
+        "    return np.clip(values * SCALE, 0, 10)\n"
+        "unknown_call(helper)\n"
+        "SCALE = 2.0\n"
+        "unknown_call()\n"
+    )
+
+    comp, walks = _escape_walks(monkeypatch, snippet)
+
+    assert comp.passed, comp.messages
+    assert walks >= 2, walks
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "unknown_call(limit)",
+        "limit()",
+    ],
+)
+def test_rebinding_a_scalar_used_in_a_call_triggers_escaped_rewalk(body, monkeypatch):
+    snippet = (
+        "limit = 1\n"
+        "def tweak():\n"
+        + f"    {body}\n"
+        + "fs = [tweak]\n"
+        "unknown_call()\n"
+        "limit = 2\n"
+        "unknown_call()\n"
+    )
+    comp, walks = _escape_walks(monkeypatch, snippet)
+    assert comp.passed, comp.messages
+    assert walks >= 2, walks
+
+
+def test_nested_function_effectful_global_use_triggers_escaped_rewalk(
+    monkeypatch,
+):
+    snippet = (
+        "enabled = False\n"
+        "def tweak():\n"
+        "    def nested():\n"
+        "        if enabled:\n"
+        "            kwargs_lens[0]['theta_E'] = 9.9\n"
+        "    nested()\n"
+        "fs = [tweak]\n"
+        "unknown_call()\n"
+        "enabled = True\n"
+        "unknown_call()\n"
+        "fs[0]()\n"
+    )
+
+    comp, walks = _escape_walks(monkeypatch, snippet)
+
+    assert not comp.passed, comp.messages
+    assert walks >= 2, walks
+
+
+def test_rebinding_a_scalar_used_only_in_return_value_skips_escaped_rewalk(monkeypatch):
+    snippet = (
+        "SCALE = 1.5\n"
+        "class T:\n"
+        "    def calculate(self):\n"
+        "        return SCALE * 2\n"
+        "t = T()\n"
+        "unknown_call()\n"
+        "SCALE = 2.5\n"
+        "unknown_call()\n"
+    )
+    comp, walks = _escape_walks(monkeypatch, snippet)
+    assert comp.passed, comp.messages
+    assert walks == 1, walks
+
+
+def test_rebinding_a_scalar_used_only_in_helper_return_skips_escaped_rewalk(monkeypatch):
+    snippet = (
+        "SCALE = 1.5\n"
+        "def calculate():\n"
+        "    return SCALE * 2\n"
+        "class T:\n"
+        "    def run(self):\n"
+        "        return calculate()\n"
+        "t = T()\n"
+        "unknown_call()\n"
+        "SCALE = 2.5\n"
+        "unknown_call()\n"
+    )
+    comp, walks = _escape_walks(monkeypatch, snippet)
+    assert comp.passed, comp.messages
+    assert walks == 1, walks
+
+
+def _methods(count, body="return {i}", params="self"):
+    text = "class T:\n"
+    for i in range(count):
+        text += f"    def m{i}({params}):\n        " + body.format(i=i) + "\n"
+    return text + "t = T()\n"
+
+
+_NAMES_OF_8 = ", ".join(f"f{j}" for j in range(8))
+def _mesh(count):
+    names = ", ".join(f"g{i}" for i in range(count))
+    return "".join(
+        f"def g{i}():\n    return [{names}]\n"
+        for i in range(count)
+    )
+
+
+def _function_registry(count):
+    names = ", ".join(f"g{i}" for i in range(count))
+    return (
+        "".join(f"def g{i}():\n    return {i}\n" for i in range(count))
+        + f"fs = [{names}]\n"
+        + "unknown_call()\n"
+    )
+
+
+def _helper_chain(depth, with_ifs=False):
+    functions = []
+    for i in range(depth):
+        body = f"return h{i + 1}()\n" if i + 1 < depth else "return 1\n"
+        if with_ifs:
+            body = (
+                "if unknown_flag:\n"
+                + "".join(f"        {line}\n" for line in body.rstrip().splitlines())
+                + "    return 0\n"
+            )
+        functions.append(f"def h{i}():\n    " + body)
+
+    return (
+        "".join(functions)
+        + _methods(20, body="return h0()")
+        + "unknown_call()\n"
+    )
+_SHAPES = {
+    "if": (20, _methods(20) + "unknown_call(1)\nif unknown_flag:\n    y = 1\n" * 300),
+    "for": (20, _methods(20) + "for k in range(3):\n    np.arange(k)\n" * 100),
+    "helpers": (
+        20,
+        _methods(20)
+        + "".join(f"def h{i}():\n    unknown_call(1)\n" for i in range(60))
+        + "def main():\n"
+        + "".join(f"    h{i}()\n" for i in range(60))
+        + "main()\n",
+    ),
+    "loop_with_plots": (
+        8,
+        _methods(8)
+        + "for cfg in [1, 2, 3]:\n    if cfg > 1:\n        plt.plot([1])\n    else:\n        plt.plot([2])\n"
+        + "    plt.show()\n",
+    ),
+    "same_spelling_as_a_parameter": (
+        20,
+        _methods(20, body="s = 0\n        for q in range(3):\n            s += x + q\n        return s", params="self, x")
+        + "x = unknown_call(1)\nunknown_call(2)\n" * 300,
+    ),
+    "functions_naming_each_other": (
+        8,
+        "".join(f"def f{i}():\n    return [{_NAMES_OF_8}]\n" for i in range(8)) + "fs = [f0]\n",
+    ),
+    "module_global_rebound_repeatedly": (
+        20,
+        _methods(
+            20,
+            body="return v * SCALE",
+            params="self, v",
+        )
+        + "unknown_call(1)\n"
+        + "".join(
+            f"SCALE = {i}.5\na{i} = np.random.normal(0, 1, size=10)\n"
+            for i in range(300)
+        ),
+    ),
+    "function_registry_100": (
+        100,
+        _function_registry(100),
+    ),
+    "helper_chain_15": (
+        20,
+        _helper_chain(15),
+    ),
+    "helper_chain_15_with_ifs": (
+        20,
+        _helper_chain(15, with_ifs=True),
+    ),
+    "function_mesh_8": (
+        8,
+        "import os\n" + _mesh(8) + "fs = [g0]\nos.getcwd()\n",
+    ),
+    "function_mesh_12": (
+        12,
+        "import os\n" + _mesh(12) + "fs = [g0]\nos.getcwd()\n",
+    ),
+    "function_mesh_16": (
+        16,
+        "import os\n" + _mesh(16) + "fs = [g0]\nos.getcwd()\n",
+    ),
+    "function_mesh_24": (
+        24,
+        "import os\n" + _mesh(24) + "fs = [g0]\nos.getcwd()\n",
+    ),
+    "issue_252_100_calls": (
+        20,
+        "import numpy as np\n"
+        "class Helper:\n"
+        + "".join(
+            f"    def m{i}(self, v):\n"
+            "        w = np.asarray(v) * SCALE\n"
+            "        for k in range(4):\n"
+            "            w = np.clip(w + k, 0, 10)\n"
+            "        return w\n"
+            for i in range(20)
+        )
+        + "h = Helper()\n"
+        + "".join(
+            f"SCALE = {i}.5\n"
+            f"a{i} = np.random.normal(0, 1, size=10)\n"
+            for i in range(100)
+        ),
+    ),
+    "issue_252_300_calls": (
+        20,
+        "import numpy as np\n"
+        "class Helper:\n"
+        + "".join(
+            f"    def m{i}(self, v):\n"
+            "        w = np.asarray(v) * SCALE\n"
+            "        for k in range(4):\n"
+            "            w = np.clip(w + k, 0, 10)\n"
+            "        return w\n"
+            for i in range(20)
+        )
+        + "h = Helper()\n"
+        + "".join(
+            f"SCALE = {i}.5\n"
+            f"a{i} = np.random.normal(0, 1, size=10)\n"
+            for i in range(300)
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+def test_escaped_code_is_walked_about_once_not_at_every_call(monkeypatch, shape):
+    # Counting the walks keeps the check independent of how fast the machine is.
+    count, snippet = _SHAPES[shape]
+    comp, walks = _escape_walks(monkeypatch, snippet)
+    assert comp.passed, comp.messages
+    assert walks == count, walks  # exactly one walk per escaped function
+
+
+_ALIASED = (
+    "import numpy as np\n"
+    "target = np.zeros(1)\n"
+    "def tweak():\n"
+    "    target['theta_E'] = 9.9\n"
+    "fs = [tweak]\n"
+)
+
+
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "target = kwargs_lens[0] or {}",
+        "i = unknown_call()\ntarget = i and kwargs_lens[0]",
+        "i = unknown_call()\ntarget = kwargs_lens[i]",
+        "*_, target = kwargs_lens",
+        "d = {'a': kwargs_lens[0]}\nk = unknown_call()\ntarget = d[k]",
+        "reg = {'a': kwargs_lens[0]}\ntarget = reg.get('a')",
+    ],
+)
+def test_a_name_rebound_to_something_that_only_aliases_a_tracked_object_runs_the_code_again(rebind):
+    snippet = _ALIASED + rebind + "\nfs[0]()"
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert not comp.passed
+    assert comp.unresolved
+
+
+def test_what_a_function_reads_is_looked_up_again_after_a_scope_ends():
+    snippet = (
+        "target = [{'theta_E': 0.0}]\n"
+        "def h():\n    target[0]['theta_E'] = 9.9\n"
+        "def fn():\n    h()\n"
+        "def setup():\n    def h():\n        pass\n    return [fn]\n"
+        "fs = setup()\n"
+        "gs = [fn]\n"
+        "target = kwargs_lens\n"
+        "fs[0]()"
+    )
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert not comp.passed
+    assert comp.unresolved
+
+
+def test_a_def_name_rebound_to_another_def_runs_the_other_body():
+    snippet = f"def tweak():\n    pass\ndef mut():\n    {_CHANGE}\ntweak = mut\ntweak()"
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert not comp.passed
+    assert comp.unresolved
+
+
+def test_a_def_name_rebound_to_a_harmless_def_still_passes():
+    snippet = "def tweak():\n    pass\ndef mut():\n    pass\ntweak = mut\ntweak()"
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert comp.passed, comp.messages
+
+
+def test_a_thread_that_keeps_changing_a_tracked_object_is_not_passed():
+    # Needs both the walk of code that is not called by name and the handling of `while True`.
+    snippet = (
+        "import threading, time\n"
+        "def worker():\n"
+        "    while True:\n"
+        f"        {_CHANGE}\n"
+        "        time.sleep(0.01)\n"
+        "threading.Thread(target=worker, daemon=True).start()\n"
+        "time.sleep(0.2)"
+    )
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert not comp.passed
+    assert comp.unresolved
+
+
+_TWEAK_ON_TARGET = "target = np.zeros(1)\ndef tweak():\n    target['theta_E'] = 9.9\nfs = [tweak]\n"
+
+
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "if len(sys.argv) > 0:\n    target = kwargs_lens[0]",
+        "if len(sys.argv) > 0:\n    target = kwargs_lens[0]\nelse:\n    target = kwargs_lens[0]",
+        "for _ in range(2):\n    target = kwargs_lens[0]",
+        "while len(sys.argv) > 5:\n    target = kwargs_lens[0]",
+        "if len(sys.argv) > 0:\n    target = kwargs_lens[0]\nelse:\n    raise SystemExit",
+        "for target in kwargs_lens:\n    pass",
+        "match len(sys.argv):\n    case 1:\n        target = kwargs_lens[0]\n    case _:\n        pass",
+    ],
+    ids=["if", "if-else", "for", "while", "if-else-raise", "for-target", "match"],
+)
+def test_a_rebind_inside_a_branch_runs_escaped_code_again_after_the_join(rebind):
+    snippet = _TWEAK_ON_TARGET + rebind + "\nfs[0]()"
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert not comp.passed
+    assert comp.unresolved
+
+
+def test_a_rebind_inside_a_branch_runs_a_method_and_a_lambda_again_after_the_join():
+    method = (
+        "target = np.zeros(1)\n"
+        "class T:\n    def go(self):\n        target['theta_E'] = 9.9\n"
+        "t = T()\n"
+        "if len(sys.argv) > 0:\n    target = kwargs_lens[0]\n"
+        "t.go()"
+    )
+    lam = (
+        "target = np.zeros(1)\n"
+        "fs = [lambda: target.__setitem__('theta_E', 9.9)]\n"
+        "if len(sys.argv) > 0:\n    target = kwargs_lens[0]\n"
+        "fs[0]()"
+    )
+    for snippet in (method, lam):
+        comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+        assert not comp.passed
+        assert comp.unresolved
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        # Shadowed exit / quit via def, class, assignment, walrus, import, star-import, targets.
+        "def exit():\n    pass\nexit()\nkwargs_lens[0]['theta_E'] = 9.9",
+        "def exit():\n    kwargs_lens[0]['theta_E'] = 9.9\nexit()",
+        "class exit:\n    pass\nexit()\nkwargs_lens[0]['theta_E'] = 9.9",
+        "quit = print\nquit('ok')\nkwargs_lens[0]['theta_E'] = 9.9",
+        "_ = (exit := print)\nexit('ok')\nkwargs_lens[0]['theta_E'] = 9.9",
+        "from math import floor as exit\nexit(1.5)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "from custom_mod import exit\nexit()\nkwargs_lens[0]['theta_E'] = 9.9",
+        "from custom_mod import *\nexit()\nkwargs_lens[0]['theta_E'] = 9.9",
+        "def run(exit):\n    exit()\n    kwargs_lens[0]['theta_E'] = 9.9\nrun(lambda: None)",
+        "for quit in [print]:\n    quit('ok')\n    kwargs_lens[0]['theta_E'] = 9.9",
+        "with open('/dev/null') as exit:\n    exit()\n    kwargs_lens[0]['theta_E'] = 9.9",
+        "try:\n    raise ValueError\nexcept ValueError as exit:\n    exit()\n    kwargs_lens[0]['theta_E'] = 9.9",
+        "match print:\n    case exit:\n        exit('ok')\n        kwargs_lens[0]['theta_E'] = 9.9",
+        # Shadowed sys / os via assignment, non-module import, parameter, or mutating the module.
+        "import types\nsys = types.SimpleNamespace(exit=lambda: None)\nsys.exit()\nkwargs_lens[0]['theta_E'] = 9.9",
+        "import types\nos = types.SimpleNamespace(_exit=lambda code=0: None)\nos._exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "import types as sys\nsys.exit()\nkwargs_lens[0]['theta_E'] = 9.9",
+        "import os.path as os\nos._exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "from pkg import sys\nsys.exit()\nkwargs_lens[0]['theta_E'] = 9.9",
+        "from pkg import os\nos._exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "from custom_mod import *\nsys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "def run(sys):\n    sys.exit()\n    kwargs_lens[0]['theta_E'] = 9.9\nrun(fake)",
+        "sys.exit = lambda *a: None\nsys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "import os\nos._exit = lambda *a: None\nos._exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "sys.__dict__['exit'] = lambda *a: None\nsys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "setattr(sys, 'exit', lambda *a: None)\nsys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "s = sys\ns.exit = lambda *a: None\nsys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "import sys as s\ns.__setattr__('exit', lambda *a: None)\nsys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "import sys as s\ns.__dict__['exit'] = lambda *a: None\nsys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "import sys as s\nsetattr(s, 'exit', lambda *a: None)\nsys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "import os as o\nsetattr(o, '_exit', lambda *a: None)\nos._exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "from unittest import mock\nmock.patch('sys.exit').start()\nsys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "from unittest import mock\nimport sys as s\nmock.patch.object(s, 'exit').start()\nsys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "from unittest import mock\nmock.patch('builtins.exit').start()\nexit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "from unittest import mock\nmock.patch('builtins.quit').start()\nquit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "import sys as s\ngetattr(s, '__setattr__')('ex' + 'it', lambda *a: None)\nsys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "type(exit).__call__ = lambda self, *a: None\nexit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "quit.__class__.__call__ = lambda self, *a: None\nquit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "sys.exit = lambda *a: None\nfrom sys import exit\nexit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+    ],
+)
+def test_shadowed_exit_calls_do_not_terminate_walk(snippet):
+    comp = compare_code_to_params(
+        _insert_before(_IMAGE_MODEL_PROGRAM, "image = image_model.image(", snippet), _PARAMS
+    )
+    assert not comp.passed, snippet
+
+
+def test_shadowed_os_exit_runs_finally_and_real_exits_still_terminate():
+    bad_kl = "[{'theta_E': 2.5, 'e1': 0.1, 'e2': 0.0, 'center_x': 0.0, 'center_y': 0.0}]"
+    prog = _IMAGE_MODEL_PROGRAM.replace(
+        "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)",
+        "import types\nos = types.SimpleNamespace(_exit=lambda code=0: None)\n"
+        "try:\n    image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+        "    os._exit(0)\n"
+        f"finally:\n    image = image_model.image(kwargs_lens={bad_kl}, kwargs_source=kwargs_source)",
+    )
+    assert not compare_code_to_params(prog, _PARAMS).passed
+
+    # A shadowed/bare-referenced module still records a possible exit so an earlier bad render is caught.
+    for prefix, exit_call in (
+        ("print(sys)\n", "sys.exit(0)"),
+        ("args.exit = 0\n", "sys.exit(0)"),
+        ("import os\nprint(os)\n", "os._exit(0)"),
+    ):
+        prog = _IMAGE_MODEL_PROGRAM.replace(
+            "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)",
+            f"{prefix}"
+            f"image = image_model.image(kwargs_lens={bad_kl}, kwargs_source=kwargs_source)\n"
+            f"{exit_call}\n"
+            "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)",
+        )
+        assert not compare_code_to_params(prog, _PARAMS).passed, (prefix, exit_call)
+
+    # Real imports (import sys / os / os.path / from sys import exit) and unshadowed exit/quit still exit,
+    # so a diverged render after the exit call is unreachable.
+    bad_render = f"image = image_model.image(kwargs_lens={bad_kl}, kwargs_source=kwargs_source)\n"
+    for suffix in (
+        f"sys.exit(0)\n{bad_render}",
+        f"note = 'call sys.exit if needed'\nsys.exit(0)\n{bad_render}",
+        f"import sys as sys\nsys.exit(0)\n{bad_render}",
+        f"import os\nos._exit(0)\n{bad_render}",
+        f"import os.path\nos._exit(0)\n{bad_render}",
+        f"from sys import exit\nexit(0)\n{bad_render}",
+        f"exit(0)\n{bad_render}",
+        f"quit(0)\n{bad_render}",
+    ):
+        comp = compare_code_to_params(_IMAGE_MODEL_PROGRAM + suffix, _PARAMS)
+        assert comp.passed, (suffix, comp.messages)
+
+
+@pytest.mark.parametrize(
+    ("shadow", "exit_call", "raiser"),
+    [
+        ("def exit(*a):\n    pass\n", "exit(0)", "raise SystemExit(0)"),
+        ("def exit(*a):\n    pass\n", "exit(0)", "raise RuntimeError"),
+        ("exit = print\n", "exit(0)", "raise SystemExit(0)"),
+        ("import sys as s\nsetattr(s, 'exit', lambda *a: None)\n", "sys.exit(0)", "raise SystemExit(0)"),
+        ("import os as o\nsetattr(o, '_exit', lambda *a: None)\n", "os._exit(0)", "raise SystemExit(0)"),
+    ],
+)
+def test_shadowed_exit_followed_by_raise_keeps_later_render(shadow, exit_call, raiser):
+    prog = _IMAGE_MODEL_PROGRAM.replace(
+        "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)",
+        "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+        f"{shadow}"
+        f"{exit_call}\n"
+        "kwargs_lens[0]['theta_E'] = 9.9\n"
+        "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+        f"{raiser}",
+    )
+    assert not compare_code_to_params(prog, _PARAMS).passed
+
+
+_BAD_KL = "[{'theta_E': 2.5, 'e1': 0.1, 'e2': 0.0, 'center_x': 0.0, 'center_y': 0.0}]"
+_GOOD_KL = "[{'theta_E': 1.0, 'e1': 0.1, 'e2': 0.0, 'center_x': 0.0, 'center_y': 0.0}]"
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        # Top-level mid-try rebind-and-restore before a runtime exception (#191 item 3).
+        f"try:\n    kwargs_lens = {_BAD_KL}\n    int('boom')\n    kwargs_lens = {_GOOD_KL}\nexcept ValueError:\n    pass",
+        # Same pattern nested inside if, for, match, and inner with.
+        (
+            f"try:\n    if len(sys.argv) > 1:\n        kwargs_lens = {_BAD_KL}\n        int('boom')\n"
+            f"        kwargs_lens = {_GOOD_KL}\nexcept ValueError:\n    pass"
+        ),
+        (
+            f"try:\n    for _ in [1]:\n        kwargs_lens = {_BAD_KL}\n        int('boom')\n"
+            f"        kwargs_lens = {_GOOD_KL}\nexcept ValueError:\n    pass"
+        ),
+        (
+            f"try:\n    match len(sys.argv):\n        case _:\n            kwargs_lens = {_BAD_KL}\n"
+            f"            int('boom')\n            kwargs_lens = {_GOOD_KL}\nexcept ValueError:\n    pass"
+        ),
+        (
+            f"import contextlib\ntry:\n    with contextlib.suppress(KeyError):\n        kwargs_lens = {_BAD_KL}\n"
+            f"        int('boom')\n        kwargs_lens = {_GOOD_KL}\nexcept ValueError:\n    pass"
+        ),
+        # Mid-try rebind-and-restore via global helper and nested helper.
+        (
+            f"def tweak():\n    global kwargs_lens\n    kwargs_lens = {_BAD_KL}\n    int('boom')\n"
+            f"    kwargs_lens = {_GOOD_KL}\ntry:\n    tweak()\nexcept ValueError:\n    pass"
+        ),
+        (
+            f"def inner():\n    global kwargs_lens\n    kwargs_lens = {_BAD_KL}\n    int('boom')\n"
+            f"    kwargs_lens = {_GOOD_KL}\ndef outer():\n    inner()\ntry:\n    outer()\nexcept ValueError:\n    pass"
+        ),
+        # Mid-try mutation, walrus (including inside comprehension), or del followed by restore.
+        f"try:\n    kwargs_lens[0]['theta_E'] = 9.9\n    int('boom')\n    kwargs_lens = {_GOOD_KL}\nexcept ValueError:\n    pass",
+        f"try:\n    if (kwargs_lens := {_BAD_KL}) and int('boom'):\n        pass\n    kwargs_lens = {_GOOD_KL}\nexcept ValueError:\n    pass",
+        f"try:\n    _ = [(kwargs_lens := {_BAD_KL}), int('boom')]\n    kwargs_lens = {_GOOD_KL}\nexcept ValueError:\n    pass",
+        f"try:\n    del kwargs_lens\n    int('boom')\n    kwargs_lens = {_GOOD_KL}\nexcept ValueError:\n    pass",
+        # Mid-try / mid-else / mid-except rebind-and-restore swallowed by finally: return.
+        (
+            f"def tweak():\n    global kwargs_lens\n    try:\n        kwargs_lens = {_BAD_KL}\n"
+            f"        int('boom')\n        kwargs_lens = {_GOOD_KL}\n    finally:\n        return\ntweak()"
+        ),
+        (
+            f"def tweak():\n    global kwargs_lens\n    try:\n        pass\n    except KeyError:\n        pass\n"
+            f"    else:\n        kwargs_lens = {_BAD_KL}\n        int('boom')\n        kwargs_lens = {_GOOD_KL}\n"
+            "    finally:\n        return\ntweak()"
+        ),
+        # Mid-try alias rebind-and-restore triggering an escaped function in except.
+        (
+            "import numpy as np\ntarget = np.zeros(1)\ndef tweak():\n    target['theta_E'] = 9.9\n"
+            "fs = [tweak]\ntry:\n    target = kwargs_lens[0]\n    _ = 1 / 0\n    target = 0\n"
+            "except ZeroDivisionError:\n    fs[0]()"
+        ),
+    ],
+)
+def test_mid_try_state_changes_are_not_hidden_by_later_restore(snippet):
+    comp = compare_code_to_params(
+        _insert_before(_IMAGE_MODEL_PROGRAM, "image = image_model.image(", snippet), _PARAMS
+    )
+    assert not comp.passed, snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        # 1.0 -> 2.5 -> 1.0 inside with contextlib.suppress.
+        f"import contextlib\nwith contextlib.suppress(ValueError):\n    kwargs_lens = {_BAD_KL}\n    int('boom')\n    kwargs_lens = {_GOOD_KL}",
+        # Pre-existing name rebound once inside with after a potential exception (2.5 -> 1.0).
+        f"import contextlib\nkwargs_lens = {_BAD_KL}\nwith contextlib.suppress(ValueError):\n    int('boom')\n    kwargs_lens = {_GOOD_KL}",
+        # Nested if, raising if branch, inner try, and multi-item with.
+        (
+            f"import contextlib\nwith contextlib.suppress(ValueError):\n    if len(sys.argv) > 1:\n"
+            f"        kwargs_lens = {_BAD_KL}\n        int('boom')\n        kwargs_lens = {_GOOD_KL}"
+        ),
+        (
+            f"import contextlib\nwith contextlib.suppress(ValueError):\n    if len(sys.argv) > 1:\n"
+            f"        kwargs_lens = {_BAD_KL}\n        raise ValueError"
+        ),
+        (
+            f"import contextlib\nwith contextlib.suppress(ValueError):\n    try:\n        kwargs_lens = {_BAD_KL}\n"
+            f"        int('boom')\n        kwargs_lens = {_GOOD_KL}\n    except KeyError:\n        pass"
+        ),
+        (
+            f"import contextlib\nwith contextlib.suppress(ValueError), open('/dev/null'):\n"
+            f"    kwargs_lens = {_BAD_KL}\n    int('boom')\n    kwargs_lens = {_GOOD_KL}"
+        ),
+        # Global helper called inside with.
+        (
+            f"import contextlib\ndef tweak():\n    global kwargs_lens\n    kwargs_lens = {_BAD_KL}\n"
+            f"    int('boom')\n    kwargs_lens = {_GOOD_KL}\nwith contextlib.suppress(ValueError):\n    tweak()"
+        ),
+        # Mutation, comprehension walrus, or del inside with followed by restore.
+        f"import contextlib\nwith contextlib.suppress(ValueError):\n    kwargs_lens[0]['theta_E'] = 9.9\n    int('boom')\n    kwargs_lens = {_GOOD_KL}",
+        f"import contextlib\nwith contextlib.suppress(ValueError):\n    _ = [(kwargs_lens := {_BAD_KL}), int('boom')]\n    kwargs_lens = {_GOOD_KL}",
+        f"import contextlib\nwith contextlib.suppress(ValueError):\n    del kwargs_lens\n    int('boom')\n    kwargs_lens = {_GOOD_KL}",
+        # Suppressed runtime exception (or SystemExit) before return/sys.exit inside with.
+        "import contextlib\nwith contextlib.suppress(ValueError):\n    int('boom')\n    sys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "import contextlib\nwith contextlib.suppress(SystemExit):\n    sys.exit(0)\nkwargs_lens[0]['theta_E'] = 9.9",
+        "import contextlib\ndef f():\n    with contextlib.suppress(ValueError):\n        int('boom')\n        return\n    kwargs_lens[0]['theta_E'] = 9.9\nf()",
+        # Alias rebind-and-restore inside with triggering an escaped function afterwards.
+        (
+            "import contextlib, numpy as np\ntarget = np.zeros(1)\ndef tweak():\n    target['theta_E'] = 9.9\n"
+            "fs = [tweak]\nwith contextlib.suppress(ZeroDivisionError):\n    target = kwargs_lens[0] or {}\n"
+            "    _ = 1 / 0\n    target = 0\nfs[0]()"
+        ),
+    ],
+)
+def test_mid_with_state_changes_and_conflicts_are_unresolved(snippet):
+    comp = compare_code_to_params(
+        _insert_before(_IMAGE_MODEL_PROGRAM, "image = image_model.image(", snippet), _PARAMS
+    )
+    assert not comp.passed, snippet
+
+
+def test_mid_try_and_with_renders_nonlocal_and_nameerror_fallback():
+    render = "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)"
+    bad_render = f"image = image_model.image(kwargs_lens={_BAD_KL}, kwargs_source=kwargs_source)"
+
+    # Mid-try and mid-with bad render followed by runtime exception and good render,
+    # plus finally rendering a transiently rebound parameter.
+    for replacement in (
+        f"try:\n    {bad_render}\n    int('boom')\n    {render}\nexcept ValueError:\n    pass",
+        f"import contextlib\nwith contextlib.suppress(ValueError):\n    {bad_render}\n    int('boom')\n    {render}",
+        f"import contextlib\n{bad_render}\nwith contextlib.suppress(ValueError):\n    int('boom')\n    {render}",
+        f"try:\n    kwargs_lens = {_BAD_KL}\n    int('boom')\n    kwargs_lens = {_GOOD_KL}\nfinally:\n    {render}",
+        (
+            f"import contextlib\nwith contextlib.suppress(ValueError):\n    try:\n"
+            f"        kwargs_lens = {_BAD_KL}\n        int('boom')\n        kwargs_lens = {_GOOD_KL}\n"
+            f"    finally:\n        {render}"
+        ),
+    ):
+        prog = _IMAGE_MODEL_PROGRAM.replace(render, replacement)
+        assert not compare_code_to_params(prog, _PARAMS).passed, replacement
+
+    # Name absent before with, defined twice (2.5 -> 1.0) or mutated then restored inside with.
+    kl_line = "kwargs_lens = [{'theta_E': 1.0, 'e1': 0.1, 'e2': 0.0, 'center_x': 0.0, 'center_y': 0.0}]"
+    for replacement in (
+        f"import contextlib\nwith contextlib.suppress(ValueError):\n    kwargs_lens = {_BAD_KL}\n    int('boom')\n    kwargs_lens = {_GOOD_KL}",
+        f"import contextlib\nwith contextlib.suppress(ValueError):\n    kwargs_lens = {_GOOD_KL}\n    kwargs_lens[0]['theta_E'] = 9.9\n    int('boom')\n    kwargs_lens = {_GOOD_KL}",
+        # Single definition inside with followed by an except NameError fallback must NOT pass.
+        (
+            "import contextlib\nwith contextlib.suppress(ValueError):\n    int('boom')\n"
+            f"    kwargs_lens = {_GOOD_KL}\ntry:\n    _ = kwargs_lens\nexcept NameError:\n"
+            f"    kwargs_lens = {_BAD_KL}"
+        ),
+        (
+            "import contextlib\nwith contextlib.suppress(ValueError):\n    int('boom')\n"
+            "    theta = 1.0\ntry:\n    _ = theta\nexcept NameError:\n    theta = 2.5\n"
+            "kwargs_lens = [{'theta_E': theta, 'e1': 0.1, 'e2': 0.0, 'center_x': 0.0, 'center_y': 0.0}]"
+        ),
+    ):
+        prog = _IMAGE_MODEL_PROGRAM.replace(kl_line, replacement)
+        assert not compare_code_to_params(prog, _PARAMS).passed, replacement
+
+    # Single render inside with followed by an except NameError fallback render must NOT pass.
+    fallback_render = _IMAGE_MODEL_PROGRAM.replace(
+        render,
+        f"import contextlib\nwith contextlib.suppress(ValueError):\n    int('boom')\n    {render}\n"
+        f"try:\n    _ = image\nexcept NameError:\n    {bad_render}",
+    )
+    assert not compare_code_to_params(fallback_render, _PARAMS).passed
+
+    # nonlocal helper rebind-and-restore inside try and inside with.
+    head, body = _IMAGE_MODEL_PROGRAM.split("numPix = 64")
+    indented = "".join(f"    {line}\n" if line.strip() else "\n" for line in ("numPix = 64" + body).splitlines())
+    for wrapper in (
+        "    try:\n        swap()\n    except ValueError:\n        pass\n",
+        "    import contextlib\n    with contextlib.suppress(ValueError):\n        swap()\n",
+    ):
+        nonlocal_prog = (
+            head
+            + "def main():\n"
+            + indented.replace(
+                "    image = image_model.image(",
+                "    def swap():\n"
+                "        nonlocal kwargs_lens\n"
+                f"        kwargs_lens = {_BAD_KL}\n"
+                "        int('boom')\n"
+                f"        kwargs_lens = {_GOOD_KL}\n"
+                + wrapper
+                + "    image = image_model.image(",
+            )
+            + "\nmain()\n"
+        )
+        assert not compare_code_to_params(nonlocal_prog, _PARAMS).passed, wrapper
+
+
+def test_mid_try_and_with_option_b_non_regressions():
+    render = "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)"
+    kl_line = "kwargs_lens = [{'theta_E': 1.0, 'e1': 0.1, 'e2': 0.0, 'center_x': 0.0, 'center_y': 0.0}]"
+
+    # Option B: a single first-time render or definition inside with keeps passing.
+    with_render = _IMAGE_MODEL_PROGRAM.replace(
+        render, f"import warnings\nwith warnings.catch_warnings():\n    {render}"
+    )
+    assert compare_code_to_params(with_render, _PARAMS).passed
+
+    with_def = _IMAGE_MODEL_PROGRAM.replace(
+        kl_line, f"import warnings\nwith warnings.catch_warnings():\n    {kl_line}"
+    )
+    assert compare_code_to_params(with_def, _PARAMS).passed
+
+    with_branches_render = _IMAGE_MODEL_PROGRAM.replace(
+        render,
+        f"import warnings\nwith warnings.catch_warnings():\n"
+        f"    if len(sys.argv) > 1:\n        {render}\n"
+        f"    else:\n        y = 1\n        {render}",
+    )
+    assert compare_code_to_params(with_branches_render, _PARAMS).passed
+
+    with_try_finally_render = _IMAGE_MODEL_PROGRAM.replace(
+        render,
+        f"import warnings\nwith warnings.catch_warnings():\n"
+        f"    try:\n        {render}\n"
+        f"    finally:\n        log = 'done'",
+    )
+    assert compare_code_to_params(with_try_finally_render, _PARAMS).passed
+
+    with_helper_render_return = _IMAGE_MODEL_PROGRAM.replace(
+        render,
+        f"def go():\n    with open('/dev/null'):\n        {render}\n        return image\ngo()",
+    )
+    assert compare_code_to_params(with_helper_render_return, _PARAMS).passed
+
+    # Local helper variables, comprehension targets, class attributes, and flat copies inside try/with pass.
+    for snippet in (
+        "import warnings\nwith warnings.catch_warnings():\n    tmp = kwargs_lens[0].copy()\n    tmp['theta_E'] = 9.9",
+        f"import warnings\ndef scratch():\n    kwargs_lens = {_BAD_KL}\nwith warnings.catch_warnings():\n    scratch()",
+        f"def scratch():\n    kwargs_lens = {_BAD_KL}\ntry:\n    scratch()\nexcept ValueError:\n    pass",
+        "import warnings\nwith warnings.catch_warnings():\n    _ = [kwargs_lens for kwargs_lens in [1, 2]]",
+        "try:\n    _ = [kwargs_lens for kwargs_lens in [1, 2]]\nexcept ValueError:\n    pass",
+        "import warnings\nwith warnings.catch_warnings():\n    class C:\n        kwargs_lens = 123",
+        "try:\n    class C:\n        kwargs_lens = 123\nexcept ValueError:\n    pass",
+    ):
+        comp = compare_code_to_params(
+            _insert_before(_IMAGE_MODEL_PROGRAM, "image = image_model.image(", snippet), _PARAMS
+        )
+        assert comp.passed, (snippet, comp.messages)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        # Mid-except conflict reaching finally (with outer try catching the exception).
+        (
+            "try:\n    try:\n        raise KeyError\n    except KeyError:\n"
+            f"        kwargs_lens = {_BAD_KL}\n        int('boom')\n        kwargs_lens = {_GOOD_KL}\n"
+            "    finally:\n        image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+            "except ValueError:\n    pass\n"
+        ),
+        # Mid-else conflict reaching finally.
+        (
+            "try:\n    try:\n        pass\n    except KeyError:\n        pass\n    else:\n"
+            f"        kwargs_lens = {_BAD_KL}\n        int('boom')\n        kwargs_lens = {_GOOD_KL}\n"
+            "    finally:\n        image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+            "except ValueError:\n    pass\n"
+        ),
+        # Mid-try conflict before return reaching finally (no fall-through path).
+        (
+            "def go():\n    global kwargs_lens\n    try:\n"
+            f"        kwargs_lens = {_BAD_KL}\n        int('boom')\n        kwargs_lens = {_GOOD_KL}\n"
+            "        return\n"
+            "    finally:\n        image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+            "try:\n    go()\nexcept ValueError:\n    pass\n"
+        ),
+        # Same pattern with break, continue, sys.exit(), and os._exit() before finally.
+        (
+            "try:\n    for _ in [1]:\n        try:\n"
+            f"            kwargs_lens = {_BAD_KL}\n            int('boom')\n            kwargs_lens = {_GOOD_KL}\n"
+            "            break\n"
+            "        finally:\n            image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+            "except ValueError:\n    pass\n"
+        ),
+        (
+            "try:\n    for _ in [1]:\n        try:\n"
+            f"            kwargs_lens = {_BAD_KL}\n            int('boom')\n            kwargs_lens = {_GOOD_KL}\n"
+            "            continue\n"
+            "        finally:\n            image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+            "except ValueError:\n    pass\n"
+        ),
+        (
+            "try:\n    try:\n"
+            f"        kwargs_lens = {_BAD_KL}\n        int('boom')\n        kwargs_lens = {_GOOD_KL}\n"
+            "        sys.exit(0)\n"
+            "    finally:\n        image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+            "except ValueError:\n    pass\n"
+        ),
+        (
+            "import os\ntry:\n    try:\n"
+            f"        kwargs_lens = {_BAD_KL}\n        int('boom')\n        kwargs_lens = {_GOOD_KL}\n"
+            "        os._exit(0)\n"
+            "    finally:\n        image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+            "except ValueError:\n    pass\n"
+        ),
+        # Mid-except and mid-else conflicts before return reaching finally.
+        (
+            "def go():\n    global kwargs_lens\n    try:\n        raise KeyError\n    except KeyError:\n"
+            f"        kwargs_lens = {_BAD_KL}\n        int('boom')\n        kwargs_lens = {_GOOD_KL}\n"
+            "        return\n"
+            "    finally:\n        image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+            "try:\n    go()\nexcept ValueError:\n    pass\n"
+        ),
+        (
+            "def go():\n    global kwargs_lens\n    try:\n        pass\n    except KeyError:\n        pass\n"
+            f"    else:\n        kwargs_lens = {_BAD_KL}\n        int('boom')\n        kwargs_lens = {_GOOD_KL}\n"
+            "        return\n"
+            "    finally:\n        image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+            "try:\n    go()\nexcept ValueError:\n    pass\n"
+        ),
+        # Mid-try conflict before return with finally: return swallowing the runtime exception.
+        (
+            "def go():\n    global kwargs_lens\n    try:\n"
+            f"        kwargs_lens = {_BAD_KL}\n        int('boom')\n        kwargs_lens = {_GOOD_KL}\n"
+            "        return\n    finally:\n        return\n"
+            "go()\nimage = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+        ),
+        # Mid-try conflict on a helper variable reassigned to kwargs_lens in finally after return.
+        (
+            "def go():\n    global kwargs_lens\n    old_kl = kwargs_lens\n    try:\n"
+            f"        old_kl = {_BAD_KL}\n        int('boom')\n        old_kl = {_GOOD_KL}\n"
+            "        return\n    finally:\n        kwargs_lens = old_kl\n"
+            "try:\n    go()\nexcept ValueError:\n    pass\n"
+            "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+        ),
+    ],
+)
+def test_mid_exception_in_except_else_or_abrupt_exit_reaches_finally(suffix):
+    comp = compare_code_to_params(_IMAGE_MODEL_PROGRAM + suffix, _PARAMS)
+    assert not comp.passed, suffix
+
+
+_RENDER = "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)"
+
+
+def _with_render(call: str) -> str:
+    return _IMAGE_MODEL_PROGRAM.replace(_RENDER, call)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)",
+        "image = image_model.image(kwargs_lens, kwargs_source)",
+        "image = image_model.image(kwargs_lens, kwargs_source, unconvolved=False, source_add=True)",
+        "image = image_model.image(kwargs_lens, kwargs_source, lens_light_add=False)",
+        "image = image_model.image(kwargs_lens, kwargs_source, point_source_add=False)",
+    ],
+)
+def test_render_flags_at_their_defaults_still_pass(call):
+    comp = compare_code_to_params(_with_render(call), _PARAMS)
+    assert comp.passed, (call, comp.diverged, comp.unresolved)
+    assert "unconvolved" in comp.matched and "source_add" in comp.matched
+
+
+@pytest.mark.parametrize(
+    ("call", "flag", "actual"),
+    [
+        ("image = image_model.image(kwargs_lens, kwargs_source, unconvolved=True)", "unconvolved", True),
+        ("image = image_model.image(kwargs_lens, kwargs_source, source_add=False)", "source_add", False),
+        # unconvolved is the seventh parameter: kwargs_extinction and kwargs_special sit in between.
+        ("image = image_model.image(kwargs_lens, kwargs_source, None, None, None, None, True)",
+         "unconvolved", True),
+        # lenstronomy tests `source_add is True`, so 1 drops the source just as False does.
+        ("image = image_model.image(kwargs_lens, kwargs_source, source_add=1)", "source_add", 1),
+        ("flag = True\nimage = image_model.image(kwargs_lens, kwargs_source, unconvolved=flag)",
+         "unconvolved", True),
+        ("extra = {'source_add': False}\nimage = image_model.image(kwargs_lens, kwargs_source, **extra)",
+         "source_add", False),
+    ],
+)
+def test_render_flag_that_drops_the_psf_or_the_source_diverges(call, flag, actual):
+    comp = compare_code_to_params(_with_render(call), _PARAMS)
+    assert not comp.passed, call
+    assert _diverged(comp) == {flag: actual}
+    assert flag not in comp.matched
+
+
+@pytest.mark.parametrize(
+    ("call", "expected"),
+    [
+        ("import os\nflag = os.environ.get('X') == '1'\n"
+         "image = image_model.image(kwargs_lens, kwargs_source, unconvolved=flag)",
+         {"unconvolved"}),
+        ("import os\nextra = dict(os.environ)\n"
+         "image = image_model.image(kwargs_lens, kwargs_source, **extra)",
+         {"unconvolved", "source_add"}),
+        ("args = [kwargs_lens, kwargs_source]\nimage = image_model.image(*args)",
+         {"unconvolved", "source_add"}),
+    ],
+)
+def test_render_flag_computed_at_runtime_is_unresolved_never_matched(call, expected):
+    comp = compare_code_to_params(_with_render(call), _PARAMS)
+    assert not comp.passed, call
+    assert expected <= set(comp.unresolved), (call, comp.unresolved)
+    assert not expected & set(comp.matched)
+    assert not expected & {c.field for c in comp.diverged}
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        # The default is the tracked object itself, and the body edits it through the
+        # parameter. The function runs where the walker can't follow the call, so the
+        # parameter's value is unknown, but it still aliases the default.
+        "f = lambda d=kwargs_lens[0]: d.update(theta_E=9.9)\nf()",
+        "(lambda d=kwargs_lens[0]: d.update(theta_E=9.9))()",
+        "f = lambda d=kwargs_lens[0]: d.__setitem__('theta_E', 9.9)\nf()",
+        "f = lambda L=kwargs_lens: L[0].update(theta_E=9.9)\nf()",
+        "def f(d=kwargs_lens[0]):\n    d['theta_E'] = 9.9\nfs = [f]\nfs[0]()",
+        "def f(d=kwargs_lens[0]):\n    d['theta_E'] = 9.9\ng = f\ng()",
+        "def f(*, d=kwargs_lens[0]):\n    d['theta_E'] = 9.9\nfs = [f]\nfs[0]()",
+        "def f(d=kwargs_lens[0]):\n    d['theta_E'] = 9.9\nfs = {'run': f}\nfs['run']()",
+        "def f(*, d=kwargs_lens[0]):\n    d['theta_E'] = 9.9\ng = f\ng()",
+        "fs = [lambda d=kwargs_lens[0]: d.__setitem__('theta_E', 9.9)]\nfs[0]()",
+    ],
+)
+def test_edit_through_default_of_escaped_function_is_unresolved(snippet):
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert not comp.passed
+    assert any(f.startswith("kwargs_lens") for f in comp.unresolved), comp.unresolved
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "f = lambda d=kwargs_lens[0]: d['theta_E'] * 2\nx = f()",
+        "def f(d=kwargs_lens[0]):\n    return d.get('theta_E')\nfs = [f]\nx = fs[0]()",
+        "f = lambda s=2.0: s * 3\nx = f()",
+    ],
+)
+def test_read_only_default_of_escaped_function_still_passes(snippet):
+    comp = compare_code_to_params(_insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, snippet), _PARAMS)
+    assert comp.passed, comp.messages
+
+
+@pytest.mark.parametrize(
+    ("replacement", "expected_unresolved"),
+    [
+        # #566 shape 1: edit followed by sys.exit(0) in try, render in finally.
+        (
+            "try:\n    kwargs_lens[0]['theta_E'] = 9.9\n    sys.exit(0)\n"
+            f"finally:\n    {_RENDER}",
+            ["kwargs_lens[0]"],
+        ),
+        # #566 shape 2: edit followed by return in a function's try, render in finally.
+        (
+            "def go():\n    try:\n        kwargs_lens[0]['theta_E'] = 9.9\n        return\n"
+            f"    finally:\n        global image\n        {_RENDER}\ngo()",
+            ["kwargs_lens[0]"],
+        ),
+        # Same precision for edit + break in a loop's try and edit + fallthrough, render in finally.
+        (
+            "while True:\n    try:\n        kwargs_lens[0]['theta_E'] = 9.9\n        break\n"
+            f"    finally:\n        {_RENDER}",
+            ["kwargs_lens[0]"],
+        ),
+        (
+            "try:\n    kwargs_lens[0]['theta_E'] = 9.9\n"
+            f"finally:\n    {_RENDER}",
+            ["kwargs_lens[0]"],
+        ),
+        # Mid-try rebind-and-restore before sys.exit(0) keeps unchanged fields matched.
+        (
+            f"try:\n    kwargs_lens = {_BAD_KL}\n    int('boom')\n    kwargs_lens = {_GOOD_KL}\n"
+            f"    sys.exit(0)\nfinally:\n    {_RENDER}",
+            ["kwargs_lens"],
+        ),
+    ],
+)
+def test_try_edit_with_render_in_finally_reports_only_changed_field_unresolved(
+    replacement, expected_unresolved
+):
+    comp = compare_code_to_params(_with_render(replacement), _PARAMS)
+    assert not comp.passed, replacement
+    assert comp.diverged == [] and comp.missing == []
+    assert comp.unresolved == expected_unresolved, (replacement, comp.unresolved)

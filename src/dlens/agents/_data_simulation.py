@@ -17,7 +17,8 @@ adds the deferred-tool resume cycle that the base class does not expose.
 
 from __future__ import annotations
 
-from typing import Any, NamedTuple, Optional
+from dataclasses import dataclass
+from typing import Any, Literal, Optional
 
 from pydantic import Field
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, ToolDenied
@@ -64,13 +65,16 @@ _NOT_SHOWN_REASON = (
 )
 
 
-class _PendingPlan(NamedTuple):
+@dataclass
+class _PendingPlan:
     """A proposed plan waiting for approve()/reject(), with what resuming it needs."""
 
     requests: DeferredToolRequests
     history: list[ModelMessage]
     deps: SimDeps
     run_kwargs: dict[str, Any]
+    # Only the call approved for execution can produce a cached simulation.
+    cache_key: str | None = None
 
 
 class DataSimulationAgent(DLensConversationalAgent):
@@ -120,6 +124,8 @@ class DataSimulationAgent(DLensConversationalAgent):
         # Per-session stash of the pending approval: the request, the full history
         # to resume from, and the deps and run options of the arun() that led to it.
         self._pending: dict[str, _PendingPlan] = {}
+        # A session can have only one request or approval decision in flight.
+        self._in_progress: dict[str, Literal["arun", "decision"]] = {}
         # The deps of the most recent approved run, which last_output reads.
         self._last_deps: SimDeps = self._deps
         # A default session so callers can use the agent without juggling ids.
@@ -136,8 +142,14 @@ class DataSimulationAgent(DLensConversationalAgent):
                 "A plan is awaiting approval for this session; call approve() or "
                 "reject() before sending a new message."
             )
+        operation = self._in_progress.get(sid)
+        if operation == "arun":
+            raise RuntimeError("A request for this session is already in progress.")
+        if operation == "decision":
+            raise RuntimeError("A decision for this session is already in progress.")
         run_deps = deps if deps is not None else self._deps
         run_kwargs = {k: kwargs[k] for k in _RESUMABLE_KWARGS if k in kwargs}
+        self._in_progress[sid] = "arun"
         return sid, run_deps, run_kwargs
 
     async def arun(self, query: str, *, session_id: str | None = None, deps: Any = None, **kwargs) -> Any:
@@ -149,20 +161,26 @@ class DataSimulationAgent(DLensConversationalAgent):
         ``usage_limits`` and ``model_settings`` keyword arguments carry over to
         approve()/reject() in the same way."""
         sid, run_deps, run_kwargs = self._prepare_turn(session_id, deps, kwargs)
-        result = await super().arun(query, session_id=sid, deps=run_deps, **kwargs)
-        self._hold_if_deferred(sid, result, run_deps, run_kwargs)
-        return result
+        try:
+            result = await super().arun(query, session_id=sid, deps=run_deps, **kwargs)
+            self._hold_if_deferred(sid, result, run_deps, run_kwargs)
+            return result
+        finally:
+            self._in_progress.pop(sid, None)
 
     async def _arun_stream_events(
         self, query: str, *, session_id: str | None = None, deps: Any = None, **kwargs
     ):
         sid, run_deps, run_kwargs = self._prepare_turn(session_id, deps, kwargs)
-        async for event in super()._arun_stream_events(
-            query, session_id=sid, deps=run_deps, **kwargs
-        ):
-            if hasattr(event, "result"):
-                self._hold_if_deferred(sid, event.result, run_deps, run_kwargs)
-            yield event
+        try:
+            async for event in super()._arun_stream_events(
+                query, session_id=sid, deps=run_deps, **kwargs
+            ):
+                if hasattr(event, "result"):
+                    self._hold_if_deferred(sid, event.result, run_deps, run_kwargs)
+                yield event
+        finally:
+            self._in_progress.pop(sid, None)
 
     async def approve(self, *, session_id: str | None = None) -> Any:
         """Approve the pending plan and resume; the simulation runs.
@@ -182,6 +200,26 @@ class DataSimulationAgent(DLensConversationalAgent):
         return await self._resume(session_id or self._session, approved=False, reason=reason)
 
     async def _resume(self, session_id: str, *, approved: bool, reason: str = "") -> Any:
+        # Acquire the per-session guard before the first await.
+        operation = self._in_progress.get(session_id)
+        if operation == "arun":
+            raise RuntimeError("A request for this session is already in progress.")
+        if operation == "decision":
+            raise RuntimeError(
+                "A decision for this session is already in progress."
+            )
+
+        self._in_progress[session_id] = "decision"
+        try:
+            return await self._resume_pending(
+                session_id, approved=approved, reason=reason
+            )
+        finally:
+            self._in_progress.pop(session_id, None)
+
+    async def _resume_pending(
+        self, session_id: str, *, approved: bool, reason: str = ""
+    ) -> Any:
         if session_id not in self._pending:
             raise RuntimeError(
                 "No plan is awaiting approval for this session; call arun() first."
@@ -204,16 +242,22 @@ class DataSimulationAgent(DLensConversationalAgent):
                 results.approvals[call.tool_call_id] = ToolDenied(reason)
             elif shown is not None and call.tool_call_id == shown.tool_call_id:
                 results.approvals[call.tool_call_id] = True
+                pending.cache_key = call.tool_call_id
             else:
                 results.approvals[call.tool_call_id] = ToolDenied(_NOT_SHOWN_REASON)
         # Resume with the deps and options of the arun() that proposed the plan,
         # not the agent's own: the simulation runs here, not in arun() (#147).
-        result = await self._agent.run(
-            message_history=pending.history,
-            deferred_tool_results=results,
-            deps=pending.deps,
-            **pending.run_kwargs,
-        )
+        try:
+            result = await self._agent.run(
+                message_history=pending.history,
+                deferred_tool_results=results,
+                deps=pending.deps,
+                **pending.run_kwargs,
+            )
+        finally:
+            # A failure before the tool ran leaves no result to protect.
+            if pending.cache_key not in pending.deps.completed_tool_calls:
+                pending.cache_key = None
 
         # Clear cached results only after a successful resume.
         for call in pending.requests.approvals:
@@ -242,13 +286,30 @@ class DataSimulationAgent(DLensConversationalAgent):
                 result.output, result.all_messages(), deps, run_kwargs
             )
 
+    def clear_session(self, session_id: str) -> None:
+        """Discard this session's history and pending plan, keeping the last output."""
+        if session_id in self._in_progress:
+            raise RuntimeError(
+                "Cannot clear a session while a request or decision is in progress."
+            )
+
+        super().clear_session(session_id)
+        pending = self._pending.pop(session_id, None)
+        if pending is not None:
+            # Different deps can share the same cache and models can reuse call IDs.
+            cache = pending.deps.completed_tool_calls
+            protected = {
+                other.cache_key
+                for other in self._pending.values()
+                if other.deps.completed_tool_calls is cache
+            }
+            for call in pending.requests.approvals:
+                if call.tool_call_id not in protected:
+                    cache.pop(call.tool_call_id, None)
+
     def reset(self) -> None:
         """Clear the default session, pending plan, and last output (handy in tests)."""
         self.clear_session(self._session)
-        pending = self._pending.pop(self._session, None)
-        if pending is not None:
-            for call in pending.requests.approvals:
-                pending.deps.completed_tool_calls.pop(call.tool_call_id, None)
         self._deps.last_output = None
         self._last_deps = self._deps
         self._session = self.create_session()

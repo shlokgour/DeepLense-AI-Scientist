@@ -8,11 +8,15 @@ driven with asyncio.run() to avoid extra test-only dependencies.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import json
+import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from pydantic_ai import DeferredToolRequests, ModelResponse, ToolCallPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.usage import UsageLimits
 
 from dlens.agents._data_simulation import (
@@ -57,6 +61,28 @@ def test_clarification_then_approval_then_report(tmp_path: Path):
         assert agent.last_output.image_shape == (64, 64)
 
     asyncio.run(run())
+
+
+def test_demo_banner_names_the_mock_backend_it_runs_even_with_deeplensesim_installed(
+    tmp_path: Path, monkeypatch, capsys
+):
+    # An empty package makes DeepLenseSim importable; the demo still forces the mock backend.
+    (tmp_path / "deeplense").mkdir()
+    (tmp_path / "deeplense" / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)  # the demo writes its images to ./outputs
+    demo_path = Path(__file__).resolve().parent.parent / "scripts" / "data_simulation_demo.py"
+    spec = importlib.util.spec_from_file_location("data_simulation_demo", demo_path)
+    demo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(demo)
+    monkeypatch.setattr(sys, "argv", ["data_simulation_demo.py"])
+
+    assert asyncio.run(demo.main()) == 0
+
+    out = capsys.readouterr().out
+    assert "DeepLenseSim importable: True" in out
+    assert "demo backend = 'mock'" in out
+    assert "'deeplense'" not in out
 
 
 def test_plan_approval_is_required_before_running(tmp_path: Path):
@@ -675,5 +701,737 @@ def test_reset_default_session_preserves_other_session_retry_cache(
         assert len(_sim_dirs(tmp_path)) == 1, (
             "Resetting another session cleared the completed tool result"
         )
+
+    asyncio.run(run())
+
+
+def test_clear_session_discards_pending_plan(tmp_path: Path):
+    async def run():
+        agent = _agent(tmp_path)
+        sid = agent.create_session()
+        await agent.arun("Generate some lensing images.", session_id=sid)
+        turn = await agent.arun("CDM, Euclid, 4 images.", session_id=sid)
+        assert isinstance(turn.output, DeferredToolRequests)
+
+        agent.clear_session(sid)
+        assert not agent._session_store.get_history(sid)
+        with pytest.raises(RuntimeError, match="No plan is awaiting approval"):
+            await agent.approve(session_id=sid)
+        assert not _sim_dirs(tmp_path)
+
+        fresh = await agent.arun("Generate some lensing images.", session_id=sid)
+        assert isinstance(fresh.output, SimClarification)
+
+    asyncio.run(run())
+
+
+def test_clear_session_preserves_other_retries_and_last_output(tmp_path: Path):
+    """A proposed call can reuse another session's ID without owning its result."""
+
+    async def run():
+        fail = False
+        reuse_id = None
+
+        def respond(messages, info):
+            if not _sim_returns(messages):
+                plan = _propose("no_sub", "Model_I")
+                if reuse_id is not None:
+                    plan.parts[0].tool_call_id = reuse_id
+                return plan
+            if fail:
+                raise RuntimeError("post-tool failure")
+            return _report(info)
+
+        agent = _agent(tmp_path, model=FunctionModel(respond))
+        deps = SimDeps(backend=MockBackend(), output_root=str(tmp_path), make_preview=False)
+        await agent.arun("Smooth lens, 2 images.", deps=deps)
+        await agent.approve()  # Establish caller deps as the source of last_output.
+
+        async def failed_approval(session):
+            turn = await agent.arun("Smooth lens, 2 images.", session_id=session, deps=deps)
+            with pytest.raises(RuntimeError, match="post-tool failure"):
+                await agent.approve(session_id=session)
+            return turn.output.approvals[0].tool_call_id
+
+        fail = True
+        sid, other = agent.create_session(), agent.create_session()
+        sid_id = await failed_approval(sid)
+        other_id = await failed_approval(other)
+        cached = deps.completed_tool_calls[other_id]
+        assert len(deps.completed_tool_calls) == 2
+        output = agent.last_output
+        assert output is not None
+
+        # Clear an unstarted plan, then clear the owner of a different cached result.
+        fresh = agent.create_session()
+        reuse_id = other_id
+        # A shallow copy of the deps still shares the retry cache.
+        await agent.arun("Smooth lens, 2 images.", session_id=fresh, deps=replace(deps))
+        agent.clear_session(fresh)
+        assert deps.completed_tool_calls[other_id] is cached
+        reuse_id = sid_id
+        await agent.arun("Smooth lens, 2 images.", session_id=fresh, deps=deps)
+        agent.clear_session(sid)
+        assert deps.completed_tool_calls == {other_id: cached}
+        assert agent._last_deps is deps and agent.last_output is output
+
+        fail = False
+        final = await agent.approve(session_id=other)
+        assert isinstance(final.output, SimReport)
+        assert len(_sim_dirs(tmp_path)) == 3
+        await agent.approve(session_id=fresh)
+        assert len(_sim_dirs(tmp_path)) == 4
+
+    asyncio.run(run())
+
+
+def test_clear_session_refused_during_approval(tmp_path: Path):
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def pause_after_tool(messages, info):
+            if not _sim_returns(messages):
+                plan = _propose("no_sub", "Model_I")
+                plan.parts[0].tool_call_id = "shared-id"
+                return plan
+            entered.set()
+            await release.wait()
+            return _report(info)
+
+        agent = _agent(tmp_path, model=FunctionModel(pause_after_tool))
+        sid, other = agent.create_session(), agent.create_session()
+        for session in (sid, other):
+            await agent.arun("Smooth lens, 2 images.", session_id=session)
+
+        approval = asyncio.create_task(agent.approve(session_id=sid))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            history = agent._session_store.get_history(sid)
+            pending = agent._pending[sid]
+            cached = pending.deps.completed_tool_calls.copy()
+            output = agent.last_output
+            assert history and cached and output is not None
+
+            with pytest.raises(RuntimeError, match="in progress"):
+                agent.clear_session(sid)
+            agent.clear_session(other)
+            assert other not in agent._pending
+            assert not agent._session_store.get_history(other)
+            assert agent._session_store.get_history(sid) == history
+            assert agent._pending[sid] is pending
+            assert pending.deps.completed_tool_calls == cached
+            assert agent.last_output is output
+        finally:
+            release.set()
+            final = await approval
+        assert isinstance(final.output, SimReport)
+        assert sid not in agent._pending
+        assert len(_sim_dirs(tmp_path)) == 1
+
+    asyncio.run(run())
+
+
+def test_concurrent_approvals_do_not_execute_simulation_twice(
+    tmp_path: Path,
+):
+    """Overlapping approvals must not execute the same plan twice."""
+
+    async def run():
+        agent = _pending_plan_agent(tmp_path)
+
+        turn = await agent.arun("Smooth lens, Model_I, 2 images.")
+        assert isinstance(turn.output, DeferredToolRequests)
+
+        real_run = agent._agent.run
+
+        async def yield_before_resume(*args, **kwargs):
+            # Let the second approval reach _agent.run too.
+            await asyncio.sleep(0)
+            return await real_run(*args, **kwargs)
+
+        agent._agent.run = yield_before_resume
+
+        results = await asyncio.gather(
+            agent.approve(),
+            agent.approve(),
+            return_exceptions=True,
+        )
+
+        successful = [
+            result for result in results
+            if not isinstance(result, BaseException)
+        ]
+
+        assert len(successful) == 1, (
+            f"Expected exactly one successful approval: {results!r}"
+        )
+
+        failures = [
+            result for result in results
+            if isinstance(result, BaseException)
+        ]
+
+        assert len(failures) == 1
+        assert isinstance(failures[0], RuntimeError)
+        assert "decision for this session is already in progress" in str(failures[0])
+
+        assert isinstance(successful[0].output, SimReport)
+
+        simulation_dirs = [
+            path for path in tmp_path.iterdir()
+            if path.is_dir()
+        ]
+
+        assert len(simulation_dirs) == 1, (
+            f"Expected exactly one simulation execution, "
+            f"found {len(simulation_dirs)}"
+        )
+
+    asyncio.run(run())
+
+
+def test_concurrent_approvals_in_separate_sessions_are_independent(
+    tmp_path: Path,
+):
+    """Approvals in different sessions must be allowed to run concurrently."""
+
+    async def run():
+        agent = _pending_plan_agent(tmp_path)
+        other_session = agent.create_session()
+
+        first = await agent.arun("Smooth lens, Model_I, 2 images.")
+        second = await agent.arun(
+            "Smooth lens, Model_I, 2 images.",
+            session_id=other_session,
+        )
+
+        assert isinstance(first.output, DeferredToolRequests)
+        assert isinstance(second.output, DeferredToolRequests)
+
+        real_run = agent._agent.run
+        entered = 0
+        both_entered = asyncio.Event()
+
+        async def wait_for_both(*args, **kwargs):
+            nonlocal entered
+            entered += 1
+
+            if entered == 2:
+                both_entered.set()
+
+            await asyncio.wait_for(both_entered.wait(), timeout=5)
+            return await real_run(*args, **kwargs)
+
+        agent._agent.run = wait_for_both
+
+        results = await asyncio.gather(
+            agent.approve(),
+            agent.approve(session_id=other_session),
+        )
+
+        assert all(isinstance(result.output, SimReport) for result in results)
+
+        simulation_dirs = [
+            path for path in tmp_path.iterdir()
+            if path.is_dir()
+        ]
+        assert len(simulation_dirs) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("first_action", "second_action", "expected_runs"),
+    [
+        ("approve", "reject", 1),
+        ("reject", "approve", 0),
+    ],
+)
+def test_concurrent_approval_and_rejection_are_serialized(
+    tmp_path: Path,
+    first_action: str,
+    second_action: str,
+    expected_runs: int,
+):
+    """Only one decision may resume a pending plan at a time."""
+
+    async def run():
+        case_root = tmp_path / first_action
+        case_root.mkdir()
+
+        agent = _pending_plan_agent(case_root)
+        turn = await agent.arun("Smooth lens, Model_I, 2 images.")
+        assert isinstance(turn.output, DeferredToolRequests)
+
+        real_run = agent._agent.run
+
+        async def yield_before_resume(*args, **kwargs):
+            await asyncio.sleep(0)
+            return await real_run(*args, **kwargs)
+
+        agent._agent.run = yield_before_resume
+
+        results = await asyncio.gather(
+            getattr(agent, first_action)(),
+            getattr(agent, second_action)(),
+            return_exceptions=True,
+        )
+
+        assert not isinstance(results[0], BaseException), repr(results[0])
+        assert isinstance(results[1], RuntimeError)
+        assert "decision for this session is already in progress" in str(results[1])
+
+        simulation_dirs = [
+            path for path in case_root.iterdir()
+            if path.is_dir()
+        ]
+        assert len(simulation_dirs) == expected_runs
+
+    asyncio.run(run())
+
+
+def _propose_image_count(num_images: int) -> ModelResponse:
+    return ModelResponse(parts=[ToolCallPart("run_simulation", {"config": {
+        "substructure_type": "no_sub",
+        "model_config_name": "Model_I",
+        "num_images": num_images,
+    }})])
+
+
+def _stream_image_count(num_images: int) -> dict[int, DeltaToolCall]:
+    return {
+        0: DeltaToolCall(
+            name="run_simulation",
+            json_args=json.dumps({"config": {
+                "substructure_type": "no_sub",
+                "model_config_name": "Model_I",
+                "num_images": num_images,
+            }}),
+            tool_call_id=f"stream-call-{num_images}",
+        )
+    }
+
+
+def test_concurrent_arun_requests_in_same_session_do_not_overwrite_pending_plan(
+    tmp_path: Path,
+):
+    async def run():
+        first_entered, release_first = asyncio.Event(), asyncio.Event()
+        model_calls = 0
+
+        async def respond(messages, info):
+            nonlocal model_calls
+            model_calls += 1
+            if model_calls == 1:
+                first_entered.set()
+                await asyncio.wait_for(release_first.wait(), timeout=5)
+                return _propose_image_count(2)
+            return _propose_image_count(3)
+
+        agent = _agent(tmp_path, model=FunctionModel(respond))
+        session_id = agent.create_session()
+        first = asyncio.create_task(
+            agent.arun("Request two images.", session_id=session_id)
+        )
+        second = None
+
+        try:
+            await asyncio.wait_for(first_entered.wait(), timeout=5)
+            second = asyncio.create_task(
+                agent.arun("Request three images.", session_id=session_id)
+            )
+            with pytest.raises(
+                RuntimeError,
+                match="request for this session is already in progress",
+            ):
+                await asyncio.wait_for(second, timeout=5)
+        finally:
+            release_first.set()
+            tasks = [first] + ([second] if second is not None else [])
+            results = await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=5,
+            )
+
+        first_result = results[0]
+        assert not isinstance(first_result, BaseException)
+        assert isinstance(first_result.output, DeferredToolRequests)
+        assert isinstance(results[1], RuntimeError)
+        assert model_calls == 1
+        assert agent._pending[session_id].requests is first_result.output
+        pending_plan = extract_plan(agent._pending[session_id].requests)
+        assert pending_plan is not None
+        assert pending_plan.num_images == 2
+
+    asyncio.run(run())
+
+
+def test_concurrent_arun_requests_in_separate_sessions_remain_independent(
+    tmp_path: Path,
+):
+    async def run():
+        both_entered, release = asyncio.Event(), asyncio.Event()
+        model_calls = 0
+
+        async def respond(messages, info):
+            nonlocal model_calls
+            model_calls += 1
+            call_number = model_calls
+            if model_calls == 2:
+                both_entered.set()
+            await asyncio.wait_for(both_entered.wait(), timeout=5)
+            await asyncio.wait_for(release.wait(), timeout=5)
+            return _propose_image_count(1 + call_number)
+
+        agent = _agent(tmp_path, model=FunctionModel(respond))
+        first_session, second_session = agent.create_session(), agent.create_session()
+        first = asyncio.create_task(
+            agent.arun("Request for the first session.", session_id=first_session)
+        )
+        second = asyncio.create_task(
+            agent.arun("Request for the second session.", session_id=second_session)
+        )
+
+        try:
+            await asyncio.wait_for(both_entered.wait(), timeout=5)
+            assert model_calls == 2
+        finally:
+            both_entered.set()
+            release.set()
+            results = await asyncio.wait_for(
+                asyncio.gather(first, second, return_exceptions=True),
+                timeout=5,
+            )
+
+        first_result, second_result = results
+        assert isinstance(first_result.output, DeferredToolRequests)
+        assert isinstance(second_result.output, DeferredToolRequests)
+        assert agent._pending[first_session].requests is first_result.output
+        assert agent._pending[second_session].requests is second_result.output
+        first_plan = extract_plan(agent._pending[first_session].requests)
+        second_plan = extract_plan(agent._pending[second_session].requests)
+        assert first_plan is not None and second_plan is not None
+        assert {first_plan.num_images, second_plan.num_images} == {2, 3}
+
+    asyncio.run(run())
+
+
+def test_arun_in_progress_state_is_released_after_model_failure(
+    tmp_path: Path,
+):
+    async def run():
+        agent = _pending_plan_agent(tmp_path)
+        session_id = agent.create_session()
+        _fail_first_run(agent)
+
+        with pytest.raises(ConnectionError, match="simulated network error"):
+            await agent.arun("Request two images.", session_id=session_id)
+        assert session_id not in agent._in_progress
+
+        result = await agent.arun("Retry the request.", session_id=session_id)
+        assert isinstance(result.output, DeferredToolRequests)
+        pending_plan = extract_plan(agent._pending[session_id].requests)
+        assert pending_plan is not None and pending_plan.num_images == 2
+
+    asyncio.run(run())
+
+
+def test_arun_in_progress_state_is_released_after_cancellation(
+    tmp_path: Path,
+):
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+        model_calls = 0
+
+        async def respond(messages, info):
+            nonlocal model_calls
+            model_calls += 1
+            if model_calls == 1:
+                entered.set()
+                await release.wait()
+            return _propose_image_count(2)
+
+        agent = _agent(tmp_path, model=FunctionModel(respond))
+        session_id = agent.create_session()
+        request = asyncio.create_task(
+            agent.arun("Request two images.", session_id=session_id)
+        )
+
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(request, timeout=5)
+        finally:
+            release.set()
+            if not request.done():
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+
+        assert session_id not in agent._in_progress
+        result = await agent.arun("Retry after cancellation.", session_id=session_id)
+        assert isinstance(result.output, DeferredToolRequests)
+        assert model_calls == 2
+
+    asyncio.run(run())
+
+
+def test_approve_during_arun_does_not_release_in_progress_request(
+    tmp_path: Path,
+):
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+        model_calls = 0
+
+        async def respond(messages, info):
+            nonlocal model_calls
+            model_calls += 1
+            call_number = model_calls
+            entered.set()
+            if call_number == 1:
+                await release.wait()
+            return _propose_image_count(call_number + 1)
+
+        agent = _agent(tmp_path, model=FunctionModel(respond))
+        session_id = agent.create_session()
+        first = asyncio.create_task(
+            agent.arun("Request two images.", session_id=session_id)
+        )
+        second = None
+
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            with pytest.raises(RuntimeError) as approval_error:
+                await agent.approve(session_id=session_id)
+
+            second = asyncio.create_task(
+                agent.arun("Request three images.", session_id=session_id)
+            )
+            with pytest.raises(
+                RuntimeError,
+                match="request for this session is already in progress",
+            ):
+                await asyncio.wait_for(second, timeout=5)
+            assert model_calls == 1
+        finally:
+            release.set()
+            tasks = [first] + ([second] if second is not None else [])
+            results = await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=5,
+            )
+
+        assert "request for this session is already in progress" in str(
+            approval_error.value
+        )
+        assert not isinstance(results[0], BaseException)
+        assert isinstance(results[0].output, DeferredToolRequests)
+        assert isinstance(results[1], RuntimeError)
+        assert model_calls == 1
+        agent.clear_session(session_id)
+        assert session_id not in agent._pending
+        assert agent._session_store.get_history(session_id) == []
+
+    asyncio.run(run())
+
+
+def test_simultaneous_arun_requests_only_allow_one_model_call(
+    tmp_path: Path,
+):
+    async def run():
+        first_entered, release_first = asyncio.Event(), asyncio.Event()
+        model_calls = 0
+
+        async def respond(messages, info):
+            nonlocal model_calls
+            model_calls += 1
+            call_number = model_calls
+            if call_number == 1:
+                first_entered.set()
+                await release_first.wait()
+            return _propose_image_count(call_number + 1)
+
+        agent = _agent(tmp_path, model=FunctionModel(respond))
+        session_id = agent.create_session()
+        first = asyncio.create_task(
+            agent.arun("Request two images.", session_id=session_id)
+        )
+        second = asyncio.create_task(
+            agent.arun("Request three images.", session_id=session_id)
+        )
+        both = asyncio.gather(first, second, return_exceptions=True)
+
+        try:
+            await asyncio.wait_for(first_entered.wait(), timeout=5)
+            second_result, = await asyncio.wait_for(
+                asyncio.gather(second, return_exceptions=True),
+                timeout=5,
+            )
+            assert isinstance(second_result, RuntimeError)
+            assert "request for this session is already in progress" in str(
+                second_result
+            )
+            assert model_calls == 1
+        finally:
+            release_first.set()
+            results = await asyncio.wait_for(both, timeout=5)
+
+        first_result, second_result = results
+        assert not isinstance(first_result, BaseException)
+        assert isinstance(first_result.output, DeferredToolRequests)
+        assert isinstance(second_result, RuntimeError)
+        assert model_calls == 1
+        pending_plan = extract_plan(agent._pending[session_id].requests)
+        assert pending_plan is not None and pending_plan.num_images == 2
+        agent.clear_session(session_id)
+        assert session_id not in agent._pending
+        assert agent._session_store.get_history(session_id) == []
+
+    asyncio.run(run())
+
+
+def test_concurrent_arun_stream_requests_in_same_session_are_serialized(
+    tmp_path: Path,
+):
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+        model_calls = 0
+
+        async def stream_response(messages, info):
+            nonlocal model_calls
+            model_calls += 1
+            call_number = model_calls
+            if call_number == 1:
+                entered.set()
+                await release.wait()
+            yield _stream_image_count(call_number + 1)
+
+        agent = _agent(
+            tmp_path,
+            model=FunctionModel(stream_function=stream_response),
+        )
+        session_id = agent.create_session()
+        first = asyncio.create_task(
+            agent.arun_stream("Request two images.", session_id=session_id)
+        )
+        second = None
+
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            second = asyncio.create_task(
+                agent.arun_stream("Request three images.", session_id=session_id)
+            )
+            with pytest.raises(
+                RuntimeError,
+                match="request for this session is already in progress",
+            ):
+                await asyncio.wait_for(second, timeout=5)
+            assert model_calls == 1
+        finally:
+            release.set()
+            tasks = [first] + ([second] if second is not None else [])
+            results = await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=5,
+            )
+
+        assert not isinstance(results[0], BaseException)
+        assert isinstance(results[0].output, DeferredToolRequests)
+        assert isinstance(results[1], RuntimeError)
+        assert model_calls == 1
+        agent.clear_session(session_id)
+        assert session_id not in agent._pending
+        assert agent._session_store.get_history(session_id) == []
+
+    asyncio.run(run())
+
+
+def test_arun_stream_releases_in_progress_state_after_model_failure(
+    tmp_path: Path,
+):
+    async def run():
+        entered = asyncio.Event()
+        stream_calls = 0
+
+        async def fail_stream(messages, info):
+            nonlocal stream_calls
+            stream_calls += 1
+            entered.set()
+            raise ConnectionError("simulated stream failure")
+            yield _stream_image_count(2)
+
+        agent = _agent(
+            tmp_path,
+            model=FunctionModel(
+                function=lambda messages, info: _propose_image_count(2),
+                stream_function=fail_stream,
+            ),
+        )
+        session_id = agent.create_session()
+
+        with pytest.raises(ConnectionError, match="simulated stream failure"):
+            await agent.arun_stream("Request two images.", session_id=session_id)
+
+        assert entered.is_set()
+        assert stream_calls == 1
+
+        result = await agent.arun("Retry after streaming failure.", session_id=session_id)
+        assert isinstance(result.output, DeferredToolRequests)
+        assert session_id in agent._pending
+
+    asyncio.run(run())
+
+
+def test_clear_session_refused_during_arun(tmp_path: Path):
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+        model_calls = 0
+
+        async def respond(messages, info):
+            nonlocal model_calls
+            model_calls += 1
+            entered.set()
+            await release.wait()
+            return _propose_image_count(2)
+
+        agent = _agent(tmp_path, model=FunctionModel(respond))
+        session_id = agent.create_session()
+        first = asyncio.create_task(
+            agent.arun("Request two images.", session_id=session_id)
+        )
+        second = None
+
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            with pytest.raises(
+                RuntimeError,
+                match="Cannot clear a session while a request or decision is in progress",
+            ):
+                agent.clear_session(session_id)
+
+            second = asyncio.create_task(
+                agent.arun("Request three images.", session_id=session_id)
+            )
+            with pytest.raises(
+                RuntimeError,
+                match="request for this session is already in progress",
+            ):
+                await asyncio.wait_for(second, timeout=5)
+            assert model_calls == 1
+        finally:
+            release.set()
+            tasks = [first] + ([second] if second is not None else [])
+            results = await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=5,
+            )
+
+        assert not isinstance(results[0], BaseException)
+        assert isinstance(results[0].output, DeferredToolRequests)
+        assert isinstance(results[1], RuntimeError)
+
+        agent.clear_session(session_id)
+        assert session_id not in agent._pending
+        assert agent._session_store.get_history(session_id) == []
 
     asyncio.run(run())
