@@ -391,8 +391,14 @@ class DockerSandbox:
         memory: Optional[str] = None,
         cpus: Optional[float] = None,
         pids_limit: Optional[int] = None,
+        hardening: bool = False,
     ) -> None:
-        """Configure the container, preferring explicit values over environment variables."""
+        """Configure the container, preferring explicit values over environment variables.
+
+        Hardening is off by default. When enabled, the container gets a read-only
+        root filesystem with tmpfs cache mounts, no Linux capabilities,
+        no-new-privileges, and swap disabled.
+        """
         self.image = (
             image if image is not None else os.getenv("DLENS_SANDBOX_IMAGE") or "dlens-lenstronomy:latest"
         )
@@ -401,6 +407,7 @@ class DockerSandbox:
         self.cpus = float(cpu_value)
         pid_value = pids_limit if pids_limit is not None else os.getenv("DLENS_SANDBOX_PIDS_LIMIT") or "256"
         self.pids_limit = int(pid_value)
+        self.hardening = hardening
         if not math.isfinite(self.cpus) or self.cpus <= 0:
             raise ValueError("cpus must be greater than zero")
         if self.pids_limit <= 0:
@@ -490,6 +497,17 @@ class DockerSandbox:
                 "docker", "run", "--rm", "--name", container_name,
                 "--network=none", f"--memory={self.memory}", f"--cpus={self.cpus:g}",
                 f"--pids-limit={self.pids_limit}",
+            ]
+            if self.hardening:
+                cmd += [
+                    "--read-only",
+                    "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
+                    "--tmpfs", "/home/sandbox:rw,nosuid,nodev,size=64m",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    f"--memory-swap={self.memory}",
+                ]
+            cmd += [
                 "-v", f"{workdir}:/work", "-w", "/work",
                 "-e", "DLENS_OUTPUT=/work/" + _OUTPUT_NAME,
                 provenance.image_id, "timeout", "-k", str(_TIMEOUT_KILL_GRACE_SECONDS),
@@ -560,11 +578,18 @@ def get_sandbox(
     memory: Optional[str] = None,
     cpus: Optional[float] = None,
     pids_limit: Optional[int] = None,
+    hardening: bool = False,
 ) -> Sandbox:
     """Return a sandbox backend. Default 'docker' (the real one); 'local' for tests."""
     name = (name or "docker").lower()
     if name == "local":
         return LocalSandbox()
     if name == "docker":
-        return DockerSandbox(image=image, memory=memory, cpus=cpus, pids_limit=pids_limit)
+        return DockerSandbox(
+            image=image,
+            memory=memory,
+            cpus=cpus,
+            pids_limit=pids_limit,
+            hardening=hardening,
+        )
     raise ValueError(f"Unknown sandbox: {name!r} (expected docker | local)")
