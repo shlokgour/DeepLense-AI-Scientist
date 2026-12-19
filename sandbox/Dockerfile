@@ -46,6 +46,7 @@ RUN git init /opt/pyHalo \
 RUN pip install --no-cache-dir --timeout 120 --retries 5 \
     "git+https://github.com/mwt5345/DeepLenseSim.git@${DEEPLENSESIM_COMMIT}"
 
+COPY smoke_test.py /opt/dlens/smoke_test.py
 
 # Untrusted generated code runs as a non-root user.
 RUN useradd -m -u 10001 sandbox
