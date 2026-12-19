@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - "sandbox/**"
+      - "src/dlens/tools/_sandbox.py"
       - ".github/workflows/sandbox-smoke.yml"
   pull_request:
     paths:
       - "sandbox/**"
+      - "src/dlens/tools/_sandbox.py"
       - ".github/workflows/sandbox-smoke.yml"
   workflow_dispatch:
 
